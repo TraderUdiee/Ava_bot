@@ -53,7 +53,7 @@ EMBED_URL = (
     f'[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)'
     f'{EMBED_MODEL}:batchEmbedContents'
 )
-Open router api url equals 'https://openrouter.ai/api/v1/chat/completions'
+​OPENROUTER_API_URL = '[https://openrouter.ai/api/v1/chat/completions]'
 FIRST_MAX_OUTPUT_TOKENS = 1024
 RETRY_MAX_OUTPUT_TOKENS = 2048
 REQUEST_TIMEOUT = 45
