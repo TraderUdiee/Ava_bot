@@ -1,4 +1,4 @@
-limport os
+import os
 import re
 import json
 import time
@@ -31,29 +31,29 @@ from telegram.ext import (
 )
 
 # ---------- Configuration from Render environment variables ----------
-TOKEN = os.environ['TELEGRAM_TOKEN']
-OWNER_ID = int(os.environ['OWNER_ID'])
+TOKEN = os.environ['TELEGRAM_TOKEN'].strip()
+OWNER_ID = int(os.environ['OWNER_ID'].strip())
 SUPABASE_URL = os.environ['SUPABASE_URL'].strip().rstrip('/')
 SUPABASE_KEY = os.environ['SUPABASE_KEY'].strip()
 OPENROUTER_KEY = os.environ['OPENROUTER_KEY'].strip()
 GOOGLE_API_KEY = os.environ['GOOGLE_API_KEY'].strip()  # Needed for lesson search embeddings
 GOOGLE_CREDS_RAW = os.environ['GOOGLE_CREDS'].strip()
 SHEET_ID = os.environ['SHEET_ID'].strip()
-SHEET_TAB = os.environ.get('SHEET_TAB', 'Form Responses 1').strip()
+SHEET_TAB = (os.environ.get('SHEET_TAB') or '').strip() or 'Form Responses 1'
 
 # Matches Naya's exact OpenRouter defaults (Render overrides are optional).
 DEFAULT_MODEL = 'anthropic/claude-haiku-5.5'
 DEFAULT_BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
 AVA_MODEL = (os.environ.get('AVA_MODEL') or '').strip() or DEFAULT_MODEL
 AVA_BACKUP_MODEL = (os.environ.get('AVA_BACKUP_MODEL') or '').strip() or DEFAULT_BACKUP_MODEL
-DAILY_TOKEN_LIMIT = int(os.environ.get('AVA_DAILY_TOKEN_LIMIT', '15000'))
+DAILY_TOKEN_LIMIT = int((os.environ.get('AVA_DAILY_TOKEN_LIMIT') or '').strip() or '15000')
 
 EMBED_MODEL = 'gemini-embedding-001'
 EMBED_URL = (
-    f'https://generativelanguage.googleapis.com/v1beta/models/'
+    f'[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)'
     f'{EMBED_MODEL}:batchEmbedContents'
 )
-OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions'
+OPENROUTER_API_URL = '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)'
 
 FIRST_MAX_OUTPUT_TOKENS = 1024
 RETRY_MAX_OUTPUT_TOKENS = 2048
@@ -61,6 +61,8 @@ REQUEST_TIMEOUT = 45
 GENERATE_TIMEOUT = 90
 HISTORY_LIMIT = 10
 MATCH_COUNT = 5
+CHUNKS_PER_PART = 2          # chunks served per lesson part (no repeated text)
+MAX_MENU_BUTTONS = 50        # Telegram safety cap per inline keyboard
 SHEET_CACHE_TTL = 180        # seconds
 SHEET_MIN_REFRESH = 20       # minimum seconds between forced API refreshes
 SHEET_STALE_MAX = 900        # max age of stale cache if Sheets API blips
@@ -72,10 +74,51 @@ PROGRAM_NAMES = {
     'PD': 'Personal Development',
     'AC': 'Academic Orientation',
 }
+PROGRAM_ALIASES = {
+    'fx': 'FX',
+    'forex': 'FX',
+    'forex trading': 'FX',
+    'trading': 'FX',
+    'evolve trading': 'FX',
+    'evolve trading community': 'FX',
+    'au': 'AU',
+    'automation': 'AU',
+    'automations': 'AU',
+    'evolve automation': 'AU',
+    'evolve automations': 'AU',
+    'pd': 'PD',
+    'personal': 'PD',
+    'personal dev': 'PD',
+    'personal development': 'PD',
+    'evolve personal development': 'PD',
+    'ac': 'AC',
+    'academic': 'AC',
+    'academics': 'AC',
+    'academic orientation': 'AC',
+    'evolve academic orientation': 'AC',
+}
 CANDIDATE_ID_RE = re.compile(r'^EV-(FX|AU|PD|AC)-[A-Z0-9]+(?:-[A-Z0-9]+)*$', re.I)
-GREETING_RE = re.compile(
-    r'^(hi|hello|hey|yo|sup|heya|hiya|howdy|good\s+(morning|afternoon|evening)|'
-    r'hi\s+ava|hello\s+ava|hey\s+ava|topics|menu|change\s+topic|switch\s+topic)'
+RESET_TO_PROGRAMS_RE = re.compile(
+    r'^(?:hi|hello|hey|yo|sup|heya|hiya|howdy|start|menu|home|restart|'
+    r'good\s+(?:morning|afternoon|evening)|'
+    r'(?:hi|hello|hey)\s+ava|'
+    r'programs?|change\s+program|switch\s+program|pick\s+program|choose\s+program)'
+    r'[\s!.,?]*$',
+    re.I,
+)
+SHOW_TOPICS_RE = re.compile(
+    r'^(?:topics?|change\s+topic|switch\s+topic|back|'
+    r'show\s+(?:me\s+)?(?:the\s+)?(?:open\s+)?topics?|'
+    r'what\s+(?:topics?|lessons?)\s+(?:are\s+)?(?:open|available)|'
+    r'what\s+can\s+(?:i\s+learn|you\s+teach)(?:\s+me)?)'
+    r'[\s!.,?]*$',
+    re.I,
+)
+CONTINUE_RE = re.compile(
+    r'^(?:yes|yep|yeah|yea|yup|ok|okay|sure|alright|ready|next|continue|go\s+on|'
+    r'go\s+ahead|more|proceed|next\s+part|keep\s+going|teach\s+(?:me\s+)?(?:more|next)|'
+    r'i(?:\'|\s+a)?m\s+ready|yes\s+(?:please|pls|ready|continue|go\s+on|next)|'
+    r'pls\s+continue|please\s+continue)'
     r'[\s!.,?]*$',
     re.I,
 )
@@ -92,7 +135,7 @@ def get_supabase():
     return client
 
 
-# ---------- Per-user asyncio lock (prevents race conditions per student) ----------
+# ---------- Per-user asyncio lock (prevents race conditions per user) ----------
 _user_locks = {}
 
 
@@ -114,7 +157,7 @@ def home():
 
 
 def run_web():
-    port = int(os.environ.get('PORT', '10000'))
+    port = int((os.environ.get('PORT') or '').strip() or '10000')
     web.run(host='0.0.0.0', port=port, use_reloader=False)
 
 
@@ -143,11 +186,61 @@ def normalize_candidate_id(text):
     return (text or '').strip().strip('.,!').upper()
 
 
+def parse_program_text(text):
+    key = re.sub(r'\s+', ' ', (text or '').strip().lower()).strip('.,!?')
+    return PROGRAM_ALIASES.get(key)
+
+
 def parse_program_from_cid(cid):
     match = CANDIDATE_ID_RE.match(normalize_candidate_id(cid))
     if not match:
         return None
     return match.group(1).upper()
+
+
+def resolve_row_program(cid, sheet_program=''):
+    prog = parse_program_from_cid(cid)
+    if prog in VALID_PROGRAMS:
+        return prog
+    prog = parse_program_text(sheet_program)
+    if prog in VALID_PROGRAMS:
+        return prog
+    return None
+
+
+def match_program_input(text, allowed_programs):
+    raw = (text or '').strip().strip('.,!?')
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(allowed_programs):
+            return 'OK', allowed_programs[idx]
+        return None, None
+    code = parse_program_text(raw)
+    if not code:
+        return None, None
+    if code in allowed_programs:
+        return 'OK', code
+    return 'DENIED', code
+
+
+def match_topic_input(text, choices):
+    raw = (text or '').strip().strip('.,!?')
+    if not raw or not choices:
+        return None
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(choices):
+            return choices[idx]
+        return None
+    low = raw.lower()
+    for t in choices:
+        if t.lower() == low:
+            return t
+    if len(low) >= 3:
+        hits = [t for t in choices if low in t.lower()]
+        if len(hits) == 1:
+            return hits[0]
+    return None
 
 
 def strip_markdown(text):
@@ -191,9 +284,20 @@ def split_message(text, limit=4000):
     return parts
 
 
-async def send_long(message, text):
-    for part in split_message(text):
-        await message.reply_text(part)
+async def send_long(message, text, reply_markup=None):
+    parts = split_message(text)
+    if not parts:
+        return
+    for idx, part in enumerate(parts):
+        markup = reply_markup if idx == len(parts) - 1 else None
+        await message.reply_text(part, reply_markup=markup)
+
+
+async def safe_answer_callback(query):
+    try:
+        await query.answer()
+    except Exception:
+        pass
 
 
 def is_private_chat(update):
@@ -212,7 +316,27 @@ def is_owner(update):
 def clear_topic_state(context):
     context.user_data.pop('topic', None)
     context.user_data.pop('topic_program', None)
+    context.user_data.pop('topic_offset', None)
+    context.user_data.pop('topic_part', None)
     context.user_data.pop('topic_choices', None)
+    context.user_data.pop('topic_menu_msg_id', None)
+
+
+def clear_flow_state(context):
+    clear_topic_state(context)
+    context.user_data.pop('stage', None)
+    context.user_data.pop('active_program', None)
+    context.user_data.pop('prog_choices', None)
+    context.user_data.pop('prog_menu_msg_id', None)
+
+
+def nav_buttons_after_finish():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton('Choose another topic', callback_data='act:topics'),
+            InlineKeyboardButton('Change program', callback_data='act:programs'),
+        ]
+    ])
 
 
 # ---------- Google Sheet access with thread-safe cache ----------
@@ -233,7 +357,7 @@ def _get_gspread_client():
     global _gspread_client
     if _gspread_client is None:
         creds_dict = _load_service_account_dict()
-        scopes = ['[https://www.googleapis.com/auth/spreadsheets.readonly](https://www.googleapis.com/auth/spreadsheets.readonly)']
+        scopes = ['https://www.googleapis.com/auth/spreadsheets.readonly']
         creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
         _gspread_client = gspread.authorize(creds)
     return _gspread_client
@@ -258,18 +382,21 @@ def _fetch_sheet_records():
     cid_idx = headers.index('candidate id')
     status_idx = headers.index('status')
     tg_idx = headers.index('telegram id')
+    prog_idx = headers.index('program') if 'program' in headers else None
 
     records = []
     for row in values[1:]:
         tg_id = normalize_tg_id(row[tg_idx] if tg_idx < len(row) else '')
         cid = normalize_candidate_id(row[cid_idx] if cid_idx < len(row) else '')
         status = (row[status_idx] if status_idx < len(row) else '').strip().upper()
+        sheet_prog = (row[prog_idx] if (prog_idx is not None and prog_idx < len(row)) else '').strip()
         if not tg_id and not cid:
             continue
         records.append({
             'telegram_id': tg_id,
             'candidate_id': cid,
             'status': status,
+            'program': resolve_row_program(cid, sheet_prog),
         })
     return records
 
@@ -363,7 +490,7 @@ def get_program_topics(program):
                 entry = {'total': 0, 'locked': 0}
                 topic_counts[t] = entry
             entry['total'] += 1
-            if row.get('is_locked'):
+            if row.get('is_locked') is True:
                 entry['locked'] += 1
         if len(rows) < page_size:
             break
@@ -396,19 +523,28 @@ def match_lesson_chunks(query_vector, program, filter_topic=None):
     return res.data or []
 
 
-def get_topic_starter_chunks(program, topic, limit=MATCH_COUNT):
-    """Fetches open chunks directly for a chosen topic (no extra embedding call)."""
+def get_topic_open_chunks(program, topic):
     sb = get_supabase()
-    res = (
-        sb.table('lesson_chunks')
-        .select('topic, content, is_locked')
-        .eq('program', program)
-        .eq('topic', topic)
-        .limit(limit * 3)
-        .execute()
-    )
-    rows = [r for r in (res.data or []) if not r.get('is_locked')]
-    return rows[:limit]
+    open_chunks = []
+    start = 0
+    page_size = 500
+    while True:
+        res = (
+            sb.table('lesson_chunks')
+            .select('topic, content, is_locked')
+            .eq('program', program)
+            .eq('topic', topic)
+            .range(start, start + page_size - 1)
+            .execute()
+        )
+        rows = res.data or []
+        for r in rows:
+            if r.get('is_locked') is not True:
+                open_chunks.append(r)
+        if len(rows) < page_size:
+            break
+        start += page_size
+    return open_chunks
 
 
 def get_history(telegram_id, limit=HISTORY_LIMIT):
@@ -722,7 +858,7 @@ def build_system_prompt(program, locked_topics, open_topics, selected_topic=None
         'cover it yet and use STATUS: UNCOVERED.\n'
         f'5. {forex_rule}'
         '6. KEEP IT SHORT AND STEP-BY-STEP: Do NOT summarize the whole book or dump all ideas at once. '
-        'Keep every reply to 2 to 4 short sentences (under ~80 words unless asked for more detail). '
+        'Keep every reply to 2 to 4 short sentences (under ~75 words unless the student asks for more detail). '
         'Teach only ONE clear idea at a time, give one quick example if helpful, and end with one '
         'short check question or ask if they are ready for the next part.\n'
         '7. PLAIN TEXT ONLY: Never use markdown symbols such as **, *, __, #, backticks, or tables.\n\n'
@@ -739,13 +875,19 @@ def build_system_prompt(program, locked_topics, open_topics, selected_topic=None
 def parse_model_response(raw_text):
     text = (raw_text or '').strip()
     match = re.match(
-        r'^\s*\[?(?:STATUS\s*:\s*)?(COVERED|UNCOVERED|LOCKED|REFUSED)\]?\s*\n+(.*)$',
+        r'^\s*\[?(?:STATUS\s*:\s*)?(COVERED|UNCOVERED|LOCKED|REFUSED)\]?(?:\s*\n+(.*)|\s*$)',
         text,
         flags=re.I | re.S,
     )
+    if not match:
+        match = re.match(
+            r'^\s*STATUS\s*:\s*(COVERED|UNCOVERED|LOCKED|REFUSED)\s*[-–:]?\s+(.*)$',
+            text,
+            flags=re.I | re.S,
+        )
     if match:
         status = match.group(1).upper()
-        reply = strip_markdown(match.group(2))
+        reply = strip_markdown(match.group(2) or '')
     else:
         status = 'COVERED'
         reply = strip_markdown(text)
@@ -761,7 +903,15 @@ def parse_model_response(raw_text):
     return status, reply
 
 
-def answer_question(telegram_id, program, question, selected_topic=None, is_topic_start=False):
+def answer_question(
+    telegram_id,
+    program,
+    question,
+    selected_topic=None,
+    mode='question',
+    topic_offset=0,
+    topic_part=1,
+):
     open_topics, locked_topics, mixed_topics = get_program_topics(program)
 
     if not open_topics and not mixed_topics:
@@ -770,23 +920,72 @@ def answer_question(telegram_id, program, question, selected_topic=None, is_topi
             return (
                 f'All lessons for {PROGRAM_NAMES[program]} ({program}) are currently locked.\n'
                 f'Locked topics: {names}'
-            )
+            ), topic_offset, topic_part, True
         log_gap(telegram_id, program, question)
         return (
             f'There are no lessons loaded for {PROGRAM_NAMES[program]} ({program}) yet. '
             'I have logged this for your instructor.'
-        )
+        ), topic_offset, topic_part, True
 
-    history_rows = get_history(telegram_id, HISTORY_LIMIT)
+    if selected_topic and selected_topic in locked_topics:
+        return (
+            f'"{selected_topic}" is currently locked by your instructor, so I cannot teach it right now.'
+        ), topic_offset, topic_part, True
 
-    if is_topic_start and selected_topic:
-        chunks = get_topic_starter_chunks(program, selected_topic, MATCH_COUNT)
-        saved_user_text = f'I want to learn: {selected_topic}'
-        prompt_question = (
-            f'I chose the topic "{selected_topic}". Teach only Part 1 in 2 to 4 short sentences '
-            'with one quick example, then ask if I am ready to continue.'
-        )
+    new_offset = topic_offset
+    new_part = topic_part
+    done_flag = False
+
+    if mode in ('start', 'continue') and selected_topic:
+        all_open = get_topic_open_chunks(program, selected_topic)
+        if not all_open:
+            return (
+                f'No open sections are available for "{selected_topic}" right now.'
+            ), topic_offset, topic_part, True
+
+        if mode == 'start':
+            clear_history(telegram_id)
+            history_rows = []
+            start_idx = 0
+            new_part = 1
+        else:
+            history_rows = get_history(telegram_id, HISTORY_LIMIT)
+            start_idx = max(0, int(topic_offset))
+            new_part = int(topic_part) + 1
+
+        if start_idx >= len(all_open):
+            return (
+                f'You have finished all open sections of "{selected_topic}". '
+                'Ask me any question about it, or tap below to pick another topic.'
+            ), start_idx, topic_part, True
+
+        chunks = all_open[start_idx : start_idx + CHUNKS_PER_PART]
+        new_offset = start_idx + len(chunks)
+        has_more = new_offset < len(all_open)
+
+        if mode == 'start':
+            saved_user_text = f'I want to learn: {selected_topic}'
+            prompt_question = (
+                f'I chose "{selected_topic}". Teach only Part 1 using these excerpts in '
+                '2 to 4 short sentences with one quick example, then ask if I am ready to continue.'
+            )
+        else:
+            saved_user_text = 'Continue to next part'
+            if has_more:
+                prompt_question = (
+                    f'Continue teaching "{selected_topic}" (Part {new_part}) using the new excerpts below. '
+                    'Do not repeat earlier parts. Keep it to 2 to 4 short sentences with one '
+                    'quick example, then ask if I am ready to continue.'
+                )
+            else:
+                prompt_question = (
+                    f'Teach the final part of "{selected_topic}" (Part {new_part}) using the new excerpts '
+                    'below in 2 to 4 short sentences. Do not repeat earlier parts. End with a short check '
+                    'question and note that they have finished the open parts of this topic.'
+                )
+        done_flag = not has_more
     else:
+        history_rows = get_history(telegram_id, HISTORY_LIMIT)
         retrieval_query = question
         if len(question.split()) < 8:
             parts = []
@@ -802,7 +1001,7 @@ def answer_question(telegram_id, program, question, selected_topic=None, is_topi
         query_vector = embed_query(retrieval_query)
         chunks = match_lesson_chunks(query_vector, program, filter_topic=selected_topic)
         if not chunks and selected_topic:
-            chunks = get_topic_starter_chunks(program, selected_topic, MATCH_COUNT)
+            chunks = get_topic_open_chunks(program, selected_topic)[:MATCH_COUNT]
         saved_user_text = question
         prompt_question = question
 
@@ -840,10 +1039,31 @@ def answer_question(telegram_id, program, question, selected_topic=None, is_topi
         log_gap(telegram_id, program, saved_user_text)
 
     save_message_pair(telegram_id, saved_user_text, reply)
-    return reply
+    return reply, new_offset, new_part, done_flag
 
 
-# ---------- Topic picker helper (zero AI cost) ----------
+# ---------- Step 1 & Step 2 menus (ZERO AI cost) ----------
+async def send_program_menu(message, context, allowed_programs, heading=None, is_owner_user=False):
+    clear_topic_state(context)
+    context.user_data['stage'] = 'pick_program'
+    context.user_data['prog_choices'] = list(allowed_programs)
+
+    rows = []
+    for idx, code in enumerate(allowed_programs, start=1):
+        label = f'{idx}. {PROGRAM_NAMES[code]} ({code})'
+        rows.append([InlineKeyboardButton(label, callback_data=f'prog:{code}')])
+
+    if heading is None:
+        heading = (
+            'Hey Udiee. Which program do you want to learn?'
+            if is_owner_user
+            else 'Which program do you want to learn?'
+        )
+
+    sent = await message.reply_text(heading, reply_markup=InlineKeyboardMarkup(rows))
+    context.user_data['prog_menu_msg_id'] = sent.message_id
+
+
 async def send_topic_menu(message, context, program, heading=None):
     open_topics, locked_topics, mixed_topics = await asyncio.to_thread(
         get_program_topics, program
@@ -851,32 +1071,49 @@ async def send_topic_menu(message, context, program, heading=None):
     choices = sorted(open_topics + mixed_topics)
     prog_name = PROGRAM_NAMES[program]
 
+    clear_topic_state(context)
+    context.user_data['active_program'] = program
+
     if not choices:
+        context.user_data['stage'] = 'pick_program'
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton('← Change program', callback_data='act:programs')]
+        ])
         if locked_topics:
             locked_str = '\n'.join(f'- {t} [LOCKED]' for t in locked_topics)
             await send_long(
                 message,
                 f'All topics for {prog_name} ({program}) are currently locked:\n{locked_str}',
+                reply_markup=markup,
             )
         else:
             await message.reply_text(
-                f'No lessons are loaded for {prog_name} ({program}) yet.'
+                f'No lessons are loaded for {prog_name} ({program}) yet.',
+                reply_markup=markup,
             )
         return
 
-    context.user_data['topic_choices'] = choices
+    display_choices = choices[:MAX_MENU_BUTTONS]
+    context.user_data['stage'] = 'pick_topic'
+    context.user_data['topic_choices'] = display_choices
     context.user_data['topic_program'] = program
 
     rows = []
-    for idx, topic in enumerate(choices):
-        label = topic if len(topic) <= 40 else topic[:37] + '...'
-        rows.append([InlineKeyboardButton(label, callback_data=f'topic:{idx}')])
+    for idx, topic in enumerate(display_choices, start=1):
+        prefix = f'{idx}. '
+        max_title = 40 - len(prefix)
+        short_title = topic if len(topic) <= max_title else topic[: max_title - 3] + '...'
+        rows.append([InlineKeyboardButton(prefix + short_title, callback_data=f'topic:{idx - 1}')])
+    rows.append([InlineKeyboardButton('← Change program', callback_data='act:programs')])
 
-    text = heading or f'Hi! Which {prog_name} ({program}) topic do you want to learn?'
+    text = heading or f'{prog_name} ({program}) — pick a topic to start:'
+    if len(choices) > MAX_MENU_BUTTONS:
+        text += f'\n(Showing first {MAX_MENU_BUTTONS} of {len(choices)} open topics.)'
     if locked_topics:
-        text += f'\n({len(locked_topics)} locked topic(s) hidden until unlocked.)'
+        text += f'\n({len(locked_topics)} locked topic(s) hidden.)'
 
-    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    sent = await message.reply_text(text, reply_markup=InlineKeyboardMarkup(rows))
+    context.user_data['topic_menu_msg_id'] = sent.message_id
 
 
 # ---------- Typing indicator helper ----------
@@ -892,17 +1129,35 @@ async def keep_typing(bot, chat_id, stop_event):
             continue
 
 
-# ---------- Access resolution helper ----------
-def resolve_student_access(telegram_id, incoming_text=''):
-    """
-    Returns dict:
-      {'action': 'TEACH', 'program': str}
-      {'action': 'CONFIRMED', 'program': str}
-      {'action': 'REPLY', 'text': str}
-    """
-    info = lookup_student_rows(telegram_id, force_refresh=False)
+# ---------- Access gatekeeper (runs BEFORE any AI call) ----------
+def _allowed_programs_from_rows(used_rows):
+    found = {r['program'] for r in used_rows if r.get('program') in VALID_PROGRAMS}
+    return [p for p in VALID_PROGRAMS if p in found]
+
+
+def _candidate_id_for_program(used_rows, program):
+    for r in used_rows:
+        if r.get('program') == program and r.get('candidate_id'):
+            return r['candidate_id']
+    return None
+
+
+def resolve_user_access(user_id, incoming_text=''):
+    if user_id == OWNER_ID:
+        return {
+            'action': 'ALLOW',
+            'is_owner': True,
+            'allowed_programs': list(VALID_PROGRAMS),
+            'used_rows': [],
+            'session_program': None,
+        }
+
+    info = lookup_student_rows(user_id, force_refresh=False)
+    if info['state'] in ('NOT_FOUND', 'INACTIVE'):
+        info = lookup_student_rows(user_id, force_refresh=True)
+
     if info['state'] == 'NOT_FOUND':
-        delete_session(telegram_id)
+        delete_session(user_id)
         return {
             'action': 'REPLY',
             'text': (
@@ -911,7 +1166,7 @@ def resolve_student_access(telegram_id, incoming_text=''):
             ),
         }
     if info['state'] == 'REMOVED':
-        delete_session(telegram_id)
+        delete_session(user_id)
         return {
             'action': 'REPLY',
             'text': (
@@ -920,7 +1175,7 @@ def resolve_student_access(telegram_id, incoming_text=''):
             ),
         }
     if info['state'] != 'OK':
-        delete_session(telegram_id)
+        delete_session(user_id)
         return {
             'action': 'REPLY',
             'text': (
@@ -931,52 +1186,139 @@ def resolve_student_access(telegram_id, incoming_text=''):
 
     used_rows = info['used_rows']
     used_cids = {r['candidate_id']: r for r in used_rows if r['candidate_id']}
-    session = get_session(telegram_id)
+    allowed_programs = _allowed_programs_from_rows(used_rows)
+    if not allowed_programs:
+        return {
+            'action': 'REPLY',
+            'text': (
+                'Your record is active, but no valid program (FX, AU, PD, AC) is set on it yet.\n\n'
+                'Please reach out to your instructor or Emre.'
+            ),
+        }
 
+    session = get_session(user_id)
     if session:
         saved_cid = normalize_candidate_id(session.get('candidate_id'))
         if saved_cid not in used_cids:
-            delete_session(telegram_id)
+            delete_session(user_id)
             session = None
 
     norm_input = normalize_candidate_id(incoming_text)
     if CANDIDATE_ID_RE.match(norm_input):
         if norm_input not in used_cids:
-            info = lookup_student_rows(telegram_id, force_refresh=True)
+            info = lookup_student_rows(user_id, force_refresh=True)
             if info['state'] == 'OK':
                 used_rows = info['used_rows']
                 used_cids = {r['candidate_id']: r for r in used_rows if r['candidate_id']}
+                allowed_programs = _allowed_programs_from_rows(used_rows)
         if norm_input in used_cids:
-            program = parse_program_from_cid(norm_input)
+            matched_row = used_cids[norm_input]
+            program = matched_row.get('program')
             if program in VALID_PROGRAMS:
-                save_session(telegram_id, norm_input, program)
-                return {'action': 'CONFIRMED', 'program': program}
-        if not session:
+                save_session(user_id, norm_input, program)
+                return {
+                    'action': 'CONFIRMED',
+                    'is_owner': False,
+                    'allowed_programs': allowed_programs,
+                    'used_rows': used_rows,
+                    'program': program,
+                }
             return {
                 'action': 'REPLY',
                 'text': (
-                    'That Candidate ID does not match your Telegram ID on an active USED record.\n\n'
-                    'Please check your ID and send it again (example: EV-FX-01-1234).'
+                    'That Candidate ID does not map to a valid program (FX, AU, PD, AC).\n\n'
+                    'Please check with your instructor or Emre.'
                 ),
             }
+        return {
+            'action': 'REPLY',
+            'text': (
+                'That Candidate ID does not match your Telegram ID on an active USED record.\n\n'
+                'Please check your ID and send it again (example: EV-FX-01-1234).'
+            ),
+        }
 
     if not session:
         return {
             'action': 'REPLY',
             'text': (
                 'Welcome! Please send your Candidate ID (example: EV-FX-01-1234) '
-                'so I can confirm your program.'
+                'so I can verify you.'
             ),
         }
 
-    return {'action': 'TEACH', 'program': session['program']}
+    return {
+        'action': 'ALLOW',
+        'is_owner': False,
+        'allowed_programs': allowed_programs,
+        'used_rows': used_rows,
+        'session_program': session.get('program'),
+    }
 
 
-def get_owner_program():
-    session = get_session(OWNER_ID)
-    if session and session.get('program') in VALID_PROGRAMS:
-        return session['program']
-    return 'FX'
+def persist_selected_program(user_id, access, program):
+    if access['is_owner']:
+        save_session(user_id, None, program)
+    else:
+        cid = _candidate_id_for_program(access['used_rows'], program)
+        save_session(user_id, cid, program)
+
+
+async def enter_program(message, context, user_id, access, program):
+    await asyncio.to_thread(persist_selected_program, user_id, access, program)
+    await send_topic_menu(message, context, program)
+
+
+async def start_selected_topic(message, context, user_id, program, selected_topic):
+    _q_count, used_tokens = await asyncio.to_thread(get_today_usage, user_id)
+    if used_tokens >= DAILY_TOKEN_LIMIT:
+        await message.reply_text(
+            f'You have reached your daily limit of {DAILY_TOKEN_LIMIT} output tokens.\n'
+            'Come back after midnight (Lagos time) to keep learning.'
+        )
+        return False
+
+    await message.reply_text(f'Topic: {selected_topic}')
+
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(
+        keep_typing(context.bot, message.chat_id, stop_typing)
+    )
+    try:
+        reply, new_offset, new_part, done_flag = await asyncio.to_thread(
+            answer_question,
+            user_id,
+            program,
+            selected_topic,
+            selected_topic=selected_topic,
+            mode='start',
+            topic_offset=0,
+            topic_part=1,
+        )
+    except Exception as err:
+        print('Topic start error:', err, flush=True)
+        traceback.print_exc()
+        await send_topic_menu(
+            message,
+            context,
+            program,
+            heading='Sorry, I ran into a problem starting that topic. Tap it again (or pick another):',
+        )
+        return False
+    finally:
+        stop_typing.set()
+        await typing_task
+
+    context.user_data['stage'] = 'teaching'
+    context.user_data['active_program'] = program
+    context.user_data['topic'] = selected_topic
+    context.user_data['topic_program'] = program
+    context.user_data['topic_offset'] = new_offset
+    context.user_data['topic_part'] = new_part
+
+    markup = nav_buttons_after_finish() if done_flag else None
+    await send_long(message, reply, reply_markup=markup)
+    return True
 
 
 # ---------- Telegram command handlers ----------
@@ -984,95 +1326,89 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private_chat(update):
         return
     user_id = update.effective_user.id
-
-    if is_owner(update):
+    lock = get_user_lock(user_id)
+    async with lock:
         try:
-            program = await asyncio.to_thread(get_owner_program)
-            clear_topic_state(context)
-            await send_topic_menu(
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(update.message, access['text'])
+                return
+            await send_program_menu(
                 update.message,
                 context,
-                program,
-                heading=(
-                    f'Hey Udiee. Active program: {PROGRAM_NAMES[program]} ({program}).\n'
-                    'Pick a topic to start (or use /program, /stats, /gaps, /reset):'
-                ),
+                access['allowed_programs'],
+                is_owner_user=access['is_owner'],
             )
         except Exception as err:
-            print('Start owner error:', err, flush=True)
+            print('Start error:', err, flush=True)
             traceback.print_exc()
-            await update.message.reply_text('I could not load topics right now. Try again shortly.')
-        return
+            await update.message.reply_text(
+                'I could not check your access right now. Please try again in a moment.'
+            )
 
-    try:
-        result = await asyncio.to_thread(resolve_student_access, user_id, '')
-        if result['action'] == 'REPLY':
-            await send_long(update.message, result['text'])
-            return
-        program = result['program']
-        clear_topic_state(context)
-        await send_topic_menu(
-            update.message,
-            context,
-            program,
-            heading=f'Hi! I am Ava, your {PROGRAM_NAMES[program]} tutor. Pick a topic to begin:',
-        )
-    except Exception as err:
-        print('Start access error:', err, flush=True)
-        traceback.print_exc()
-        await update.message.reply_text(
-            'I could not check your access right now. Please try again in a moment.'
-        )
+
+async def programs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await start_cmd(update, context)
 
 
 async def topics_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private_chat(update):
         return
     user_id = update.effective_user.id
-
-    try:
-        if is_owner(update):
-            program = await asyncio.to_thread(get_owner_program)
-        else:
-            result = await asyncio.to_thread(resolve_student_access, user_id, '')
-            if result['action'] == 'REPLY':
-                await send_long(update.message, result['text'])
+    lock = get_user_lock(user_id)
+    async with lock:
+        try:
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(update.message, access['text'])
                 return
-            program = result['program']
 
-        await send_topic_menu(update.message, context, program)
-    except Exception as err:
-        print('Topics error:', err, flush=True)
-        traceback.print_exc()
-        await update.message.reply_text(
-            'I could not load the topics right now. Please try again in a moment.'
-        )
+            allowed = access['allowed_programs']
+            current = context.user_data.get('active_program') or access.get('session_program')
+            if current in allowed:
+                await send_topic_menu(update.message, context, current)
+            else:
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    heading='Pick a program first to see its open topics:',
+                    is_owner_user=access['is_owner'],
+                )
+        except Exception as err:
+            print('Topics error:', err, flush=True)
+            traceback.print_exc()
+            await update.message.reply_text(
+                'I could not load topics right now. Please try again in a moment.'
+            )
 
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private_chat(update):
         return
     user_id = update.effective_user.id
-    try:
-        if is_owner(update):
-            program = await asyncio.to_thread(get_owner_program)
-        else:
-            result = await asyncio.to_thread(resolve_student_access, user_id, '')
-            if result['action'] == 'REPLY':
-                await send_long(update.message, result['text'])
+    lock = get_user_lock(user_id)
+    async with lock:
+        try:
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(update.message, access['text'])
                 return
-            program = result['program']
-        await asyncio.to_thread(clear_history, user_id)
-        clear_topic_state(context)
-        await send_topic_menu(
-            update.message,
-            context,
-            program,
-            heading='Memory cleared. Which topic do you want to learn?',
-        )
-    except Exception as err:
-        print('Reset error:', err, flush=True)
-        await update.message.reply_text('I could not clear your chat memory right now.')
+            await asyncio.to_thread(clear_history, user_id)
+            clear_flow_state(context)
+            await send_program_menu(
+                update.message,
+                context,
+                access['allowed_programs'],
+                heading='Memory cleared. Which program do you want to learn?',
+                is_owner_user=access['is_owner'],
+            )
+        except Exception as err:
+            print('Reset error:', err, flush=True)
+            await update.message.reply_text('I could not clear your chat memory right now.')
 
 
 async def switch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1080,48 +1416,48 @@ async def switch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user_id = update.effective_user.id
     if is_owner(update):
-        await update.message.reply_text('Use /program FX, AU, PD, or AC to switch programs.')
+        await start_cmd(update, context)
         return
-    try:
-        await asyncio.to_thread(delete_session, user_id)
-        await asyncio.to_thread(clear_history, user_id)
-        clear_topic_state(context)
-    except Exception as err:
-        print('Switch error:', err, flush=True)
-        await update.message.reply_text('I could not reset your program session right now.')
-        return
-    await update.message.reply_text(
-        'Okay. Send your Candidate ID (example: EV-FX-01-1234) to confirm your program.'
-    )
+    lock = get_user_lock(user_id)
+    async with lock:
+        try:
+            await asyncio.to_thread(delete_session, user_id)
+            await asyncio.to_thread(clear_history, user_id)
+            clear_flow_state(context)
+        except Exception as err:
+            print('Switch error:', err, flush=True)
+            await update.message.reply_text('I could not reset your session right now.')
+            return
+        await update.message.reply_text(
+            'Okay. Send your Candidate ID (example: EV-FX-01-1234) to verify again.'
+        )
 
 
 async def program_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private_chat(update) or not is_owner(update):
         return
     args = context.args or []
-    if not args:
-        current = await asyncio.to_thread(get_owner_program)
-        await update.message.reply_text(
-            f'Current program: {current} ({PROGRAM_NAMES[current]})\n'
-            'To switch, send: /program FX, /program AU, /program PD, or /program AC'
-        )
-        return
-    choice = args[0].strip().upper()
-    if choice not in VALID_PROGRAMS:
-        await update.message.reply_text('Valid options are: FX, AU, PD, AC')
-        return
-    try:
-        await asyncio.to_thread(save_session, OWNER_ID, None, choice)
-        clear_topic_state(context)
-        await send_topic_menu(
-            update.message,
-            context,
-            choice,
-            heading=f'Switched to {PROGRAM_NAMES[choice]} ({choice}). Pick a topic:',
-        )
-    except Exception as err:
-        print('Program switch error:', err, flush=True)
-        await update.message.reply_text('I could not save the program switch right now.')
+    lock = get_user_lock(update.effective_user.id)
+    async with lock:
+        access = await asyncio.to_thread(resolve_user_access, update.effective_user.id, '')
+        if not args:
+            await send_program_menu(
+                update.message,
+                context,
+                access['allowed_programs'],
+                is_owner_user=True,
+            )
+            return
+        status, choice = match_program_input(' '.join(args), VALID_PROGRAMS)
+        if status != 'OK':
+            await update.message.reply_text('Valid options are: FX, AU, PD, AC')
+            return
+        try:
+            await enter_program(update.message, context, update.effective_user.id, access, choice)
+        except Exception as err:
+            print('Program switch error:', err, flush=True)
+            traceback.print_exc()
+            await update.message.reply_text('I could not open that program right now.')
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1133,7 +1469,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as err:
         print('Stats error:', err, flush=True)
-        await update.message.reply_text('I could not read today\'s stats right now.')
+        await update.message.reply_text("I could not read today's stats right now.")
         return
     await update.message.reply_text(
         f'Ava Stats ({today}, Lagos time)\n'
@@ -1166,25 +1502,72 @@ async def gaps_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_long(update.message, '\n'.join(lines))
 
 
-# ---------- Topic button handler ----------
-async def handle_topic_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ---------- Inline button handlers ----------
+async def handle_program_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.message or query.message.chat.type != 'private':
         return
-    await query.answer()
+    await safe_answer_callback(query)
 
     user_id = query.from_user.id
     lock = get_user_lock(user_id)
     async with lock:
+        msg_id = query.message.message_id
+        if msg_id == context.user_data.get('last_handled_prog_menu_msg_id'):
+            return
+
         try:
-            if is_owner(update):
-                program = await asyncio.to_thread(get_owner_program)
-            else:
-                result = await asyncio.to_thread(resolve_student_access, user_id, '')
-                if result['action'] == 'REPLY':
-                    await send_long(query.message, result['text'])
-                    return
-                program = result['program']
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(query.message, access['text'])
+                return
+
+            code = query.data.split(':', 1)[1].strip().upper()
+            allowed = access['allowed_programs']
+            if code not in allowed:
+                await send_program_menu(
+                    query.message,
+                    context,
+                    allowed,
+                    heading='You do not have access to that program. Pick one below:',
+                    is_owner_user=access['is_owner'],
+                )
+                return
+
+            context.user_data['last_handled_prog_menu_msg_id'] = msg_id
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+
+            await enter_program(query.message, context, user_id, access, code)
+        except Exception as err:
+            context.user_data.pop('last_handled_prog_menu_msg_id', None)
+            print('Program button error:', err, flush=True)
+            traceback.print_exc()
+            await query.message.reply_text('Could not load topics for that program right now. Try again shortly.')
+
+
+async def handle_topic_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.message or query.message.chat.type != 'private':
+        return
+    await safe_answer_callback(query)
+
+    user_id = query.from_user.id
+    lock = get_user_lock(user_id)
+    async with lock:
+        msg_id = query.message.message_id
+        if msg_id == context.user_data.get('last_handled_topic_menu_msg_id'):
+            return
+
+        try:
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(query.message, access['text'])
+                return
 
             try:
                 idx = int(query.data.split(':', 1)[1])
@@ -1192,65 +1575,88 @@ async def handle_topic_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                 return
 
             choices = context.user_data.get('topic_choices') or []
-            choices_prog = context.user_data.get('topic_program')
-            if choices_prog != program or idx < 0 or idx >= len(choices):
+            program = context.user_data.get('topic_program')
+            allowed = access['allowed_programs']
+
+            if not program or program not in allowed:
+                await send_program_menu(
+                    query.message,
+                    context,
+                    allowed,
+                    heading='That menu expired. Which program do you want to learn?',
+                    is_owner_user=access['is_owner'],
+                )
+                return
+
+            if idx < 0 or idx >= len(choices):
                 await send_topic_menu(
                     query.message,
                     context,
                     program,
-                    heading='That menu expired. Pick a topic below:',
+                    heading='That topic menu expired. Pick a topic below:',
                 )
                 return
 
             selected_topic = choices[idx]
+            context.user_data['last_handled_topic_menu_msg_id'] = msg_id
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except Exception:
                 pass
 
-            _q_count, used_tokens = await asyncio.to_thread(get_today_usage, user_id)
-            if used_tokens >= DAILY_TOKEN_LIMIT:
-                await query.message.reply_text(
-                    f'You have reached your daily limit of {DAILY_TOKEN_LIMIT} output tokens.\n'
-                    'Come back after midnight (Lagos time) to keep learning.'
-                )
+            await start_selected_topic(query.message, context, user_id, program, selected_topic)
+        except Exception as err:
+            context.user_data.pop('last_handled_topic_menu_msg_id', None)
+            print('Topic button error:', err, flush=True)
+            traceback.print_exc()
+            await query.message.reply_text('Could not open that topic right now. Send /topics and try again.')
+
+
+async def handle_action_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.message or query.message.chat.type != 'private':
+        return
+    await safe_answer_callback(query)
+
+    user_id = query.from_user.id
+    lock = get_user_lock(user_id)
+    async with lock:
+        try:
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(query.message, access['text'])
                 return
 
-            context.user_data['topic'] = selected_topic
-            context.user_data['topic_program'] = program
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
 
-            await query.message.reply_text(f'Topic: {selected_topic}')
+            action = query.data.split(':', 1)[1].strip().lower()
+            allowed = access['allowed_programs']
+            if action == 'programs':
+                await send_program_menu(
+                    query.message,
+                    context,
+                    allowed,
+                    is_owner_user=access['is_owner'],
+                )
+            elif action == 'topics':
+                current = context.user_data.get('active_program') or access.get('session_program')
+                if current in allowed:
+                    await send_topic_menu(query.message, context, current)
+                else:
+                    await send_program_menu(
+                        query.message,
+                        context,
+                        allowed,
+                        is_owner_user=access['is_owner'],
+                    )
         except Exception as err:
-            print('Topic button pre-check error:', err, flush=True)
+            print('Action button error:', err, flush=True)
             traceback.print_exc()
-            await query.message.reply_text('Could not open that topic right now. Try again shortly.')
-            return
-
-        stop_typing = asyncio.Event()
-        typing_task = asyncio.create_task(
-            keep_typing(context.bot, query.message.chat_id, stop_typing)
-        )
-        try:
-            reply = await asyncio.to_thread(
-                answer_question,
-                user_id,
-                program,
-                selected_topic,
-                selected_topic=selected_topic,
-                is_topic_start=True,
-            )
-        except Exception as err:
-            print('Topic start error:', err, flush=True)
-            traceback.print_exc()
-            await query.message.reply_text(
-                'Sorry, I ran into a problem starting that topic. Please tap it again in a moment.'
-            )
-            return
-        finally:
-            stop_typing.set()
-            await typing_task
-
-        await send_long(query.message, reply)
+            await query.message.reply_text('Could not load that menu right now. Try again shortly.')
 
 
 # ---------- Main text message handler ----------
@@ -1266,33 +1672,143 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lock = get_user_lock(user_id)
     async with lock:
         try:
-            if is_owner(update):
-                program = await asyncio.to_thread(get_owner_program)
-            else:
-                result = await asyncio.to_thread(resolve_student_access, user_id, text)
-                if result['action'] == 'REPLY':
-                    await send_long(update.message, result['text'])
-                    return
-                if result['action'] == 'CONFIRMED':
-                    program = result['program']
-                    clear_topic_state(context)
-                    await send_topic_menu(
+            access = await asyncio.to_thread(resolve_user_access, user_id, text)
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(update.message, access['text'])
+                return
+
+            allowed = access['allowed_programs']
+            is_owner_user = access['is_owner']
+
+            # Just verified with Candidate ID -> Step 1: ask which program (0 AI cost)
+            if access['action'] == 'CONFIRMED':
+                clear_flow_state(context)
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    heading='Verified! Which program do you want to learn?',
+                    is_owner_user=False,
+                )
+                return
+
+            stage = context.user_data.get('stage')
+            active_program = context.user_data.get('active_program')
+
+            # Guard if student's active program was revoked on the Sheet
+            if active_program and active_program not in allowed:
+                clear_flow_state(context)
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    heading='Your program access changed. Pick a program below:',
+                    is_owner_user=is_owner_user,
+                )
+                return
+
+            # Greetings / "programs" / "menu" -> ALWAYS Step 1 (0 AI cost)
+            if RESET_TO_PROGRAMS_RE.match(text):
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    is_owner_user=is_owner_user,
+                )
+                return
+
+            # "topics" / "change topic" / "back" -> Step 2 (or Step 1 if no program chosen)
+            if SHOW_TOPICS_RE.match(text):
+                prog = active_program if active_program in allowed else None
+                if prog:
+                    await send_topic_menu(update.message, context, prog)
+                else:
+                    await send_program_menu(
                         update.message,
                         context,
-                        program,
-                        heading=f'Confirmed! Welcome to Evolve {PROGRAM_NAMES[program]}. Pick a topic to start:',
+                        allowed,
+                        is_owner_user=is_owner_user,
+                    )
+                return
+
+            # Step 1 (or cold start after Render restart): NEVER call AI yet!
+            if stage in (None, 'pick_program'):
+                status, chosen_prog = match_program_input(text, allowed)
+                if status == 'OK':
+                    await enter_program(update.message, context, user_id, access, chosen_prog)
+                elif status == 'DENIED':
+                    await send_program_menu(
+                        update.message,
+                        context,
+                        allowed,
+                        heading=f'You are not enrolled in {PROGRAM_NAMES[chosen_prog]} ({chosen_prog}). Pick one below:',
+                        is_owner_user=is_owner_user,
+                    )
+                else:
+                    await send_program_menu(
+                        update.message,
+                        context,
+                        allowed,
+                        is_owner_user=is_owner_user,
+                    )
+                return
+
+            # Step 2 (waiting for topic choice): NEVER call AI yet!
+            if stage == 'pick_topic':
+                choices = context.user_data.get('topic_choices') or []
+                prog = context.user_data.get('topic_program') or active_program
+                if not prog or prog not in allowed:
+                    await send_program_menu(
+                        update.message,
+                        context,
+                        allowed,
+                        is_owner_user=is_owner_user,
                     )
                     return
-                program = result['program']
 
-            # Short greeting or menu request -> show topic buttons immediately (0 AI cost)
-            if GREETING_RE.match(text):
-                heading = (
-                    f'Hey Udiee. Which {PROGRAM_NAMES[program]} ({program}) topic do you want to learn?'
-                    if is_owner(update)
-                    else f'Hi! Which {PROGRAM_NAMES[program]} topic do you want to learn?'
+                # Match topic choice FIRST (numbers like "1" / "2" pick topics, never programs!)
+                picked = match_topic_input(text, choices)
+                if picked:
+                    await start_selected_topic(update.message, context, user_id, prog, picked)
+                    return
+
+                # Only allow switching programs by name/code (never bare digits)
+                other_prog = parse_program_text(text)
+                if other_prog and other_prog != prog:
+                    if other_prog in allowed:
+                        await enter_program(update.message, context, user_id, access, other_prog)
+                    else:
+                        await send_program_menu(
+                            update.message,
+                            context,
+                            allowed,
+                            heading=f'You are not enrolled in {PROGRAM_NAMES[other_prog]} ({other_prog}). Pick one below:',
+                            is_owner_user=is_owner_user,
+                        )
+                    return
+
+                await send_topic_menu(
+                    update.message,
+                    context,
+                    prog,
+                    heading=f'Tap a {PROGRAM_NAMES[prog]} ({prog}) topic below (or send its number/name):',
                 )
-                await send_topic_menu(update.message, context, program, heading=heading)
+                return
+
+            # Step 3 (teaching): program & topic are both locked in
+            active_topic = (
+                context.user_data.get('topic')
+                if context.user_data.get('topic_program') == active_program
+                else None
+            )
+            if not active_program or not active_topic:
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    is_owner_user=is_owner_user,
+                )
                 return
 
             _q_count, used_tokens = await asyncio.to_thread(get_today_usage, user_id)
@@ -1310,25 +1826,28 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        active_topic = (
-            context.user_data.get('topic')
-            if context.user_data.get('topic_program') == program
-            else None
-        )
+        cur_offset = int(context.user_data.get('topic_offset') or 0)
+        cur_part = int(context.user_data.get('topic_part') or 1)
+        mode = 'continue' if CONTINUE_RE.match(text) else 'question'
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(
             keep_typing(context.bot, update.effective_chat.id, stop_typing)
         )
         try:
-            reply = await asyncio.to_thread(
+            reply, new_offset, new_part, done_flag = await asyncio.to_thread(
                 answer_question,
                 user_id,
-                program,
+                active_program,
                 text,
                 selected_topic=active_topic,
-                is_topic_start=False,
+                mode=mode,
+                topic_offset=cur_offset,
+                topic_part=cur_part,
             )
+            if mode == 'continue':
+                context.user_data['topic_offset'] = new_offset
+                context.user_data['topic_part'] = new_part
         except Exception as err:
             print('Answer error:', err, flush=True)
             traceback.print_exc()
@@ -1341,7 +1860,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             stop_typing.set()
             await typing_task
 
-        await send_long(update.message, reply)
+        markup = nav_buttons_after_finish() if (done_flag and mode == 'continue') else None
+        await send_long(update.message, reply, reply_markup=markup)
 
 
 def main():
@@ -1353,20 +1873,23 @@ def main():
         .build()
     )
     app.add_handler(CommandHandler('start', start_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('programs', programs_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('topics', topics_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('reset', reset_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('switch', switch_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('program', program_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('stats', stats_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('gaps', gaps_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(handle_program_button, pattern=r'^prog:'))
     app.add_handler(CallbackQueryHandler(handle_topic_button, pattern=r'^topic:'))
+    app.add_handler(CallbackQueryHandler(handle_action_button, pattern=r'^act:'))
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
             handle_text,
         )
     )
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == '__main__':
