@@ -48,6 +48,40 @@ AVA_MODEL = (os.environ.get('AVA_MODEL') or '').strip() or DEFAULT_MODEL
 AVA_BACKUP_MODEL = (os.environ.get('AVA_BACKUP_MODEL') or '').strip() or DEFAULT_BACKUP_MODEL
 DAILY_TOKEN_LIMIT = int((os.environ.get('AVA_DAILY_TOKEN_LIMIT') or '').strip() or '15000')
 
+# ---------- Voice settings (if a key is missing, that feature is simply off) ----------
+GROQ_API_KEY = (os.environ.get('GROQ_API_KEY') or '').strip()
+DEEPGRAM_API_KEY = (os.environ.get('DEEPGRAM_API_KEY') or '').strip()
+VOICE_TOKEN_LIMIT = int((os.environ.get('AVA_VOICE_TOKEN_LIMIT') or '').strip() or '9000')
+VOICE_CHAR_LIMIT = int((os.environ.get('AVA_VOICE_CHAR_LIMIT') or '').strip() or '3000')
+MAX_VOICE_SECONDS = 120
+GROQ_STT_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
+STT_MODEL = 'whisper-large-v3-turbo'
+DEEPGRAM_TTS_URL = 'https://api.deepgram.com/v2/speak'
+TTS_REQUEST_LIMIT = 1900     # Deepgram accepts up to 2,000 characters per request
+
+VOICES = {
+    'hannah': 'Hannah',
+    'kit': 'Kit',
+    'alexis': 'Alexis',
+    'sienna': 'Sienna',
+    'cole': 'Cole',
+    'miles': 'Miles',
+    'aisha': 'Aisha',
+    'alma': 'Alma',
+}
+DEFAULT_VOICE = 'aisha'
+MODE_NAMES = {'voice': 'Voice', 'text': 'Text', 'both': 'Voice and text'}
+VOICE_WARNING = (
+    'Note: voice uses up your daily limit faster than text. '
+    'When your voice allowance finishes, I will continue in text.'
+)
+SWITCH_MODE_RE = re.compile(
+    r'^(?:(?:ava|please|pls|kindly|can\s+you|could\s+you|i\s+want\s+to|let\'?s)\s+)*'
+    r'(?:switch|change)(?:\s+(?:me|it))?(?:\s+back)?\s+to\s+(voice|text|both)'
+    r'(?:\s+(?:mode|messages?|notes?|replies|please|pls|now))*[\s!.?]*$',
+    re.I,
+)
+
 EMBED_MODEL = 'gemini-embedding-001'
 EMBED_URL = (
     'https://generativelanguage.googleapis.com/v1beta/models/'
@@ -243,6 +277,22 @@ def match_topic_input(text, choices):
     return None
 
 
+def parse_mode_switch(text):
+    phrase = re.sub(r',', '', (text or '').strip())
+    phrase = re.sub(r'\b(?:voice\s+and\s+text|text\s+and\s+voice)\b', 'both', phrase, flags=re.I)
+    match = SWITCH_MODE_RE.match(phrase)
+    return match.group(1).lower() if match else None
+
+
+def parse_mode_word(text):
+    phrase = re.sub(r'\s+', ' ', (text or '').lower()).strip(' .,!?')
+    if phrase in ('voice and text', 'text and voice', 'both'):
+        return 'both'
+    if phrase in ('voice', 'text'):
+        return phrase
+    return None
+
+
 def strip_markdown(text):
     text = (text or '').replace('```', '').replace('`', '')
     text = text.replace('**', '').replace('__', '')
@@ -284,6 +334,20 @@ def split_message(text, limit=4000):
     return parts
 
 
+def split_for_both(text):
+    """Both mode: explanation goes to voice, the closing question(s) go to text."""
+    text = (text or '').strip()
+    pieces = re.split(r'(?<=[.!?:])(\s+)', text)
+    units = [pieces[i] + (pieces[i + 1] if i + 1 < len(pieces) else '')
+             for i in range(0, len(pieces), 2)]
+    cut = len(units)
+    while cut > 0 and units[cut - 1].strip().endswith('?'):
+        cut -= 1
+    spoken = ''.join(units[:cut]).strip()
+    written = ''.join(units[cut:]).strip()
+    return spoken, written
+
+
 async def send_long(message, text, reply_markup=None):
     parts = split_message(text)
     if not parts:
@@ -321,6 +385,7 @@ def clear_topic_state(context):
     context.user_data.pop('focus', None)
     context.user_data.pop('focus_plan', None)
     context.user_data.pop('focus_chunks', None)
+    context.user_data.pop('experience', None)
     context.user_data.pop('topic_choices', None)
     context.user_data.pop('topic_menu_msg_id', None)
 
@@ -680,6 +745,195 @@ def get_latest_gaps(limit=20):
     return res.data or []
 
 
+# ---------- Voice storage (falls back to memory if a table is missing) ----------
+_prefs_cache = {}          # telegram_id -> {'mode': ..., 'voice': ...}
+_voice_chars_cache = {}    # (telegram_id, date) -> characters spoken
+_preview_cache = {}        # voice -> Telegram file_id of the preview note
+
+
+def get_prefs(telegram_id):
+    if telegram_id in _prefs_cache:
+        return dict(_prefs_cache[telegram_id])
+    prefs = {'mode': 'text', 'voice': DEFAULT_VOICE}
+    try:
+        res = (
+            get_supabase().table('ava_voice_prefs')
+            .select('mode, voice')
+            .eq('telegram_id', telegram_id)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if rows:
+            if rows[0].get('mode') in MODE_NAMES:
+                prefs['mode'] = rows[0]['mode']
+            if rows[0].get('voice') in VOICES:
+                prefs['voice'] = rows[0]['voice']
+        _prefs_cache[telegram_id] = dict(prefs)
+    except Exception as err:
+        print('Voice prefs read error:', err, flush=True)
+    return prefs
+
+
+def save_prefs(telegram_id, **changes):
+    prefs = get_prefs(telegram_id)
+    prefs.update(changes)
+    _prefs_cache[telegram_id] = dict(prefs)
+    try:
+        get_supabase().table('ava_voice_prefs').upsert(
+            {
+                'telegram_id': telegram_id,
+                'mode': prefs['mode'],
+                'voice': prefs['voice'],
+                'updated_at': datetime.now(timezone.utc).isoformat(),
+            },
+            on_conflict='telegram_id',
+        ).execute()
+    except Exception as err:
+        print('Voice prefs save error:', err, flush=True)
+
+
+def get_voice_chars(telegram_id):
+    key = (telegram_id, today_lagos_str())
+    stored = 0
+    try:
+        res = (
+            get_supabase().table('ava_voice_usage')
+            .select('characters')
+            .eq('telegram_id', telegram_id)
+            .eq('usage_date', key[1])
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if rows:
+            stored = int(rows[0].get('characters') or 0)
+    except Exception as err:
+        print('Voice usage read error:', err, flush=True)
+    return max(stored, _voice_chars_cache.get(key, 0))
+
+
+def add_voice_chars(telegram_id, count):
+    key = (telegram_id, today_lagos_str())
+    total = get_voice_chars(telegram_id) + count
+    _voice_chars_cache[key] = total
+    try:
+        get_supabase().table('ava_voice_usage').upsert(
+            {'telegram_id': telegram_id, 'usage_date': key[1], 'characters': total},
+            on_conflict='telegram_id,usage_date',
+        ).execute()
+    except Exception as err:
+        print('Voice usage save error:', err, flush=True)
+
+
+def get_preview_file_id(voice):
+    if voice in _preview_cache:
+        return _preview_cache[voice]
+    try:
+        res = (
+            get_supabase().table('ava_voice_previews')
+            .select('file_id')
+            .eq('voice', voice)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if rows:
+            _preview_cache[voice] = rows[0]['file_id']
+            return rows[0]['file_id']
+    except Exception as err:
+        print('Preview read error:', err, flush=True)
+    return None
+
+
+def save_preview_file_id(voice, file_id):
+    _preview_cache[voice] = file_id
+    try:
+        get_supabase().table('ava_voice_previews').upsert(
+            {'voice': voice, 'file_id': file_id}, on_conflict='voice'
+        ).execute()
+    except Exception as err:
+        print('Preview save error:', err, flush=True)
+
+
+# ---------- Speech to text (Groq) and text to speech (Deepgram) ----------
+def transcribe_audio(audio_bytes, filename):
+    res = requests.post(
+        GROQ_STT_URL,
+        headers={'Authorization': f'Bearer {GROQ_API_KEY}'},
+        files={'file': (filename, audio_bytes)},
+        data={'model': STT_MODEL, 'language': 'en', 'temperature': '0'},
+        timeout=REQUEST_TIMEOUT,
+    )
+    if res.status_code != 200:
+        raise RuntimeError(f'Transcription failed ({res.status_code}): {res.text[:250]}')
+    return clean_text(res.json().get('text') or '').strip()
+
+
+def synthesize_speech(text, voice):
+    res = requests.post(
+        DEEPGRAM_TTS_URL,
+        params={'model': f'flux-{voice}-en', 'encoding': 'opus', 'container': 'ogg'},
+        headers={'Authorization': f'Token {DEEPGRAM_API_KEY}'},
+        json={'text': text},
+        timeout=REQUEST_TIMEOUT,
+    )
+    if res.status_code != 200 or not res.content:
+        raise RuntimeError(f'Deepgram failed ({res.status_code}): {res.text[:250]}')
+    return res.content
+
+
+# ---------- Delivering a lesson reply in the student's chosen mode ----------
+async def deliver(message, context, user_id, text, reply_markup=None):
+    prefs = await asyncio.to_thread(get_prefs, user_id)
+    mode = prefs['mode'] if DEEPGRAM_API_KEY else 'text'
+    if mode == 'text':
+        await send_long(message, text, reply_markup=reply_markup)
+        return
+
+    if mode == 'both':
+        spoken, written = split_for_both(text)
+        if not spoken:
+            await send_long(message, text, reply_markup=reply_markup)
+            return
+    else:
+        spoken, written = text.strip(), ''
+
+    used = await asyncio.to_thread(get_voice_chars, user_id)
+    if used + len(spoken) > VOICE_CHAR_LIMIT:
+        today = today_lagos_str()
+        if context.user_data.get('voice_cap_notice') != today:
+            context.user_data['voice_cap_notice'] = today
+            await message.reply_text(
+                'Your voice allowance for today is finished, so I will continue in text.'
+            )
+        await send_long(message, text, reply_markup=reply_markup)
+        return
+
+    pieces = split_message(spoken, TTS_REQUEST_LIMIT)
+    for idx, piece in enumerate(pieces):
+        try:
+            try:
+                await context.bot.send_chat_action(
+                    chat_id=message.chat_id, action=ChatAction.RECORD_VOICE
+                )
+            except Exception:
+                pass
+            audio = await asyncio.to_thread(synthesize_speech, piece, prefs['voice'])
+            await asyncio.to_thread(add_voice_chars, user_id, len(piece))
+            markup = reply_markup if idx == len(pieces) - 1 and not written else None
+            await message.reply_voice(voice=audio, reply_markup=markup)
+        except Exception as err:
+            print('Voice reply error:', err, flush=True)
+            # Send whatever has not been spoken yet as text
+            rest = '\n'.join(pieces[idx:] + ([written] if written else []))
+            await send_long(message, rest, reply_markup=reply_markup)
+            return
+
+    if written:
+        await send_long(message, written, reply_markup=reply_markup)
+
+
 # ---------- Embeddings (Google) + text generation (OpenRouter) ----------
 def embed_query(text):
     body = {
@@ -855,16 +1109,24 @@ def build_system_prompt(program, locked_topics, open_topics, selected_topic=None
         'Say politely that it is locked right now and use STATUS: LOCKED.\n'
         '3. OPEN TOPICS AVAILABLE:\n'
         f'   {open_list}\n'
-        '4. GROUNDING: Answer ONLY from the excerpts inside <lesson_excerpts> (and earlier open '
-        'lesson messages). Do not invent facts or summarize outside lessons. If the excerpts do not '
-        'cover the question (and it is not locked), say honestly that your current lessons do not '
-        'cover it yet and use STATUS: UNCOVERED.\n'
+        '4. GROUNDING: Take every fact ONLY from the excerpts inside <lesson_excerpts> (and earlier '
+        'open lesson messages). Do not invent facts or summarize outside lessons. Everyday analogies '
+        'are allowed as illustrations, but they must not add new facts about the subject. If the '
+        'excerpts do not cover the question (and it is not locked), say honestly that your current '
+        'lessons do not cover it yet and use STATUS: UNCOVERED.\n'
         f'5. {forex_rule}'
         '6. KEEP IT SHORT AND STEP-BY-STEP: Do NOT summarize the whole book or dump all ideas at once. '
-        'Keep every reply to 2 to 4 short sentences (under ~75 words unless the student asks for more detail). '
-        'Teach only ONE clear idea at a time, give one quick example if helpful, and end with one '
-        'short check question or ask if they are ready for the next part.\n'
-        '7. PLAIN TEXT ONLY: Never use markdown symbols such as **, *, __, #, backticks, or tables.\n\n'
+        'Keep every reply to 3 to 6 short sentences (under ~110 words unless the student asks for '
+        'more detail). Teach only ONE clear idea at a time and end with one short question that checks '
+        'they are following, or ask if they are ready for the next part.\n'
+        '7. PLAIN TEXT ONLY: Never use markdown symbols such as **, *, __, #, backticks, or tables.\n'
+        '8. TEACHING STYLE: Explain from zero, assuming the student is new to the idea. Paint a '
+        'picture from everyday life (a bank, a market, a shop, school, a phone) that the student has '
+        'likely experienced, then connect it to the real concept. When the student answers your '
+        'question, respond to their answer first and build on their own experience. Such replies are '
+        'STATUS: COVERED.\n'
+        '9. LANGUAGE: Reply only in plain, standard English. Never use Nigerian Pidgin or slang, even '
+        'if the student writes or speaks that way or asks you to.\n\n'
         'OUTPUT FORMAT (VERY IMPORTANT):\n'
         'Start line 1 with exactly one of these tags:\n'
         'STATUS: COVERED\n'
@@ -1086,9 +1348,11 @@ def plan_focus(telegram_id, program, topic, focus):
     task = (
         'Do NOT teach yet. Split ONLY what the student wants to learn into 2 to 4 parts, '
         'using only the excerpts. Write one short line per part, each starting with '
-        '"Part 1:", "Part 2:" and so on, saying what that part will cover. Then ask if they '
-        'are ready for Part 1. If the excerpts do not cover their request, say so, give no '
-        'parts, ask what else they want to learn, and use STATUS: UNCOVERED.'
+        '"Part 1:", "Part 2:" and so on, saying what that part will cover. Then, before Part 1, '
+        'ask ONE simple question about an everyday experience of the student that you can use as '
+        'an analogy for this subject (for example, whether they have ever used a bank app or bought '
+        'something at a market). End with that question. If the excerpts do not cover their request, '
+        'say so, give no parts, ask what else they want to learn, and use STATUS: UNCOVERED.'
     )
     status, reply = _ask_tutor(telegram_id, program, topic, task, chunks, [], focus)
     if status == 'UNCOVERED':
@@ -1098,20 +1362,37 @@ def plan_focus(telegram_id, program, topic, focus):
     return status, reply, chunks
 
 
-def teach_part(telegram_id, program, topic, focus, plan, chunks, part, total):
+def teach_part(telegram_id, program, topic, focus, plan, chunks, part, total,
+               student_text=None, experience=None):
     ending = (
         'This is the last part, so end with one short check question.'
         if part >= total
-        else 'End by asking if they are ready for the next part.'
+        else 'End with one short question that checks they are following, and tell them to '
+             'say "next" when they are ready to continue.'
+    )
+    if part == 1 and student_text:
+        picture = (
+            'The student has just answered your question about their experience. Acknowledge the '
+            'answer, paint a picture from that everyday experience, then use it to explain the '
+            'concept. If they have no such experience, pick another simple everyday one.'
+        )
+    else:
+        picture = (
+            'Carry on with the same everyday picture where it still fits, or use a new simple one.'
+        )
+    experience_line = (
+        f'What the student said about their experience: <experience>{clean_text(experience)}</experience>\n'
+        if experience else ''
     )
     task = (
         f'The student wants to learn: <focus>{clean_text(focus)}</focus>\n'
         f'Lesson plan:\n<plan>{clean_text(plan)}</plan>\n'
-        f'Teach ONLY Part {part} of this plan in 3 to 5 short sentences with one quick '
-        f'example. Do not repeat earlier parts. {ending}'
+        f'{experience_line}'
+        f'Teach ONLY Part {part} of this plan in 4 to 7 short sentences. {picture} '
+        f'Do not repeat earlier parts. {ending}'
     )
     history_rows = get_history(telegram_id, HISTORY_LIMIT)
-    request = f'Teach me Part {part}'
+    request = student_text if student_text else f'Teach me Part {part}'
     status, reply = _ask_tutor(telegram_id, program, topic, task, chunks, history_rows, request)
     if status == 'COVERED':
         save_message_pair(telegram_id, request, reply)
@@ -1345,20 +1626,160 @@ async def enter_program(message, context, user_id, access, program):
     await send_topic_menu(message, context, program)
 
 
+async def send_mode_menu(message, context, topic):
+    context.user_data['stage'] = 'pick_mode'
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton('Voice', callback_data='mode:voice'),
+        InlineKeyboardButton('Text', callback_data='mode:text'),
+        InlineKeyboardButton('Both', callback_data='mode:both'),
+    ]])
+    await message.reply_text(
+        f'Topic: {topic}\n\nHow would you like me to teach you?', reply_markup=markup
+    )
+
+
+async def set_mode(message, context, user_id, mode):
+    """Save the mode, then carry on from wherever the student is."""
+    await asyncio.to_thread(save_prefs, user_id, mode=mode)
+    text = f'{MODE_NAMES[mode]} mode is on.'
+    if mode != 'text':
+        text += f'\n\n{VOICE_WARNING}\n\nSend /voices to choose how I sound.'
+    await message.reply_text(text)
+    if context.user_data.get('stage') == 'pick_mode':
+        context.user_data['stage'] = 'await_focus'
+        await deliver(message, context, user_id, 'What would you like to learn from this one?')
+
+
 async def start_selected_topic(message, context, user_id, program, selected_topic):
-    # Ask what the student wants before teaching anything (no AI cost)
-    for key in ('focus', 'focus_plan', 'focus_chunks'):
+    # Ask how, then what, the student wants before teaching anything (no AI cost)
+    for key in ('focus', 'focus_plan', 'focus_chunks', 'experience'):
         context.user_data.pop(key, None)
-    context.user_data['stage'] = 'await_focus'
     context.user_data['active_program'] = program
     context.user_data['topic'] = selected_topic
     context.user_data['topic_program'] = program
     context.user_data['topic_offset'] = 0
     context.user_data['topic_part'] = 0
+    if DEEPGRAM_API_KEY:
+        await send_mode_menu(message, context, selected_topic)
+        return True
+    context.user_data['stage'] = 'await_focus'
     await message.reply_text(
         f'Topic: {selected_topic}\n\nWhat would you like to learn from this one?'
     )
     return True
+
+
+# ---------- Voice chooser ----------
+async def send_voice_menu(message, user_id):
+    prefs = await asyncio.to_thread(get_prefs, user_id)
+    buttons = [
+        InlineKeyboardButton(name, callback_data=f'vsel:{key}') for key, name in VOICES.items()
+    ]
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    await message.reply_text(
+        f'Your current voice is {VOICES[prefs["voice"]]}. Tap a name to hear it:',
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def send_voice_preview(message, voice):
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton('Accept', callback_data=f'vok:{voice}'),
+        InlineKeyboardButton('Pick another', callback_data='vmore'),
+    ]])
+    caption = f'{VOICES[voice]}. Would you like this voice?'
+    file_id = await asyncio.to_thread(get_preview_file_id, voice)
+    if file_id:
+        try:
+            await message.reply_voice(voice=file_id, caption=caption, reply_markup=markup)
+            return
+        except Exception as err:
+            print('Cached preview error:', err, flush=True)
+    line = (
+        f"Hi, I'm Ava. This is the {VOICES[voice]} voice, "
+        'and this is how I will sound when I teach you.'
+    )
+    audio = await asyncio.to_thread(synthesize_speech, line, voice)
+    sent = await message.reply_voice(voice=audio, caption=caption, reply_markup=markup)
+    if sent.voice:
+        await asyncio.to_thread(save_preview_file_id, voice, sent.voice.file_id)
+
+
+async def voices_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
+    user_id = update.effective_user.id
+    async with get_user_lock(user_id):
+        try:
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(update.message, access['text'])
+                return
+            if not DEEPGRAM_API_KEY:
+                await update.message.reply_text('Voice replies are not switched on yet.')
+                return
+            await send_voice_menu(update.message, user_id)
+        except Exception as err:
+            print('Voices error:', err, flush=True)
+            traceback.print_exc()
+            await update.message.reply_text('I could not load the voices right now.')
+
+
+async def handle_voice_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles mode:, vsel:, vok: and vmore buttons."""
+    query = update.callback_query
+    if not query or not query.message or query.message.chat.type != 'private':
+        return
+    await safe_answer_callback(query)
+
+    user_id = query.from_user.id
+    async with get_user_lock(user_id):
+        try:
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
+            if access['action'] == 'REPLY':
+                clear_flow_state(context)
+                await send_long(query.message, access['text'])
+                return
+
+            action, _, value = query.data.partition(':')
+            if action == 'vmore':
+                await send_voice_menu(query.message, user_id)
+                return
+            if action == 'vsel' and value in VOICES:
+                await send_voice_preview(query.message, value)
+                return
+
+            if action == 'mode' and value in MODE_NAMES:
+                # Ignore taps on an old menu from another topic or before a restart
+                if context.user_data.get('stage') != 'pick_mode':
+                    await query.message.reply_text(
+                        'That menu has expired. Say "switch to voice", "switch to text" '
+                        'or "switch to both".'
+                    )
+                    return
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                await set_mode(query.message, context, user_id, value)
+                return
+
+            if action == 'vok' and value in VOICES:
+                await asyncio.to_thread(save_prefs, user_id, voice=value)
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                prefs = await asyncio.to_thread(get_prefs, user_id)
+                text = f'Done. {VOICES[value]} is now your voice.'
+                if prefs['mode'] == 'text':
+                    text += '\nYou are in Text mode. Say "switch to voice" to hear me.'
+                await query.message.reply_text(text)
+        except Exception as err:
+            print('Voice button error:', err, flush=True)
+            traceback.print_exc()
+            await query.message.reply_text('I could not do that right now. Please try again.')
 
 
 # ---------- Telegram command handlers ----------
@@ -1699,7 +2120,7 @@ async def handle_action_button(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.message.reply_text('Could not load that menu right now. Try again shortly.')
 
 
-# ---------- Main text message handler ----------
+# ---------- Main text and voice-note handlers ----------
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private_chat(update) or not update.message.text:
         return
@@ -1709,234 +2130,328 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    lock = get_user_lock(user_id)
-    async with lock:
+    async with get_user_lock(user_id):
+        await process_input(update, context, user_id, text)
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return
+    media = update.message.voice or update.message.audio
+    if not media:
+        return
+    user_id = update.effective_user.id
+
+    async with get_user_lock(user_id):
         try:
-            access = await asyncio.to_thread(resolve_user_access, user_id, text)
+            # Access is checked BEFORE any transcription call
+            access = await asyncio.to_thread(resolve_user_access, user_id, '')
             if access['action'] == 'REPLY':
                 clear_flow_state(context)
                 await send_long(update.message, access['text'])
                 return
-
-            allowed = access['allowed_programs']
-            is_owner_user = access['is_owner']
-
-            # Just verified with Candidate ID -> Step 1: ask which program (0 AI cost)
-            if access['action'] == 'CONFIRMED':
-                clear_flow_state(context)
-                await send_program_menu(
-                    update.message,
-                    context,
-                    allowed,
-                    heading='Verified! Which program do you want to learn?',
-                    is_owner_user=False,
+            if not GROQ_API_KEY:
+                await update.message.reply_text('I cannot listen to voice notes yet. Please type it.')
+                return
+            duration = media.duration
+            if hasattr(duration, 'total_seconds'):
+                duration = duration.total_seconds()
+            if (duration or 0) > MAX_VOICE_SECONDS:
+                await update.message.reply_text(
+                    'That voice note is too long. Please keep it under 2 minutes.'
                 )
                 return
-
-            stage = context.user_data.get('stage')
-            active_program = context.user_data.get('active_program')
-
-            # Guard if student's active program was revoked on the Sheet
-            if active_program and active_program not in allowed:
-                clear_flow_state(context)
-                await send_program_menu(
-                    update.message,
-                    context,
-                    allowed,
-                    heading='Your program access changed. Pick a program below:',
-                    is_owner_user=is_owner_user,
-                )
-                return
-
-            # Greetings / "programs" / "menu" -> ALWAYS Step 1 (0 AI cost)
-            if RESET_TO_PROGRAMS_RE.match(text):
-                await send_program_menu(
-                    update.message,
-                    context,
-                    allowed,
-                    is_owner_user=is_owner_user,
-                )
-                return
-
-            # "topics" / "change topic" / "back" -> Step 2 (or Step 1 if no program chosen)
-            if SHOW_TOPICS_RE.match(text):
-                prog = active_program if active_program in allowed else None
-                if prog:
-                    await send_topic_menu(update.message, context, prog)
-                else:
-                    await send_program_menu(
-                        update.message,
-                        context,
-                        allowed,
-                        is_owner_user=is_owner_user,
-                    )
-                return
-
-            # Step 1 (or cold start after Render restart): NEVER call AI yet!
-            if stage in (None, 'pick_program'):
-                status, chosen_prog = match_program_input(text, allowed)
-                if status == 'OK':
-                    await enter_program(update.message, context, user_id, access, chosen_prog)
-                elif status == 'DENIED':
-                    await send_program_menu(
-                        update.message,
-                        context,
-                        allowed,
-                        heading=f'You are not enrolled in {PROGRAM_NAMES[chosen_prog]} ({chosen_prog}). Pick one below:',
-                        is_owner_user=is_owner_user,
-                    )
-                else:
-                    await send_program_menu(
-                        update.message,
-                        context,
-                        allowed,
-                        is_owner_user=is_owner_user,
-                    )
-                return
-
-            # Step 2 (waiting for topic choice): NEVER call AI yet!
-            if stage == 'pick_topic':
-                choices = context.user_data.get('topic_choices') or []
-                prog = context.user_data.get('topic_program') or active_program
-                if not prog or prog not in allowed:
-                    await send_program_menu(
-                        update.message,
-                        context,
-                        allowed,
-                        is_owner_user=is_owner_user,
-                    )
-                    return
-
-                # Match topic choice FIRST (numbers like "1" / "2" pick topics, never programs!)
-                picked = match_topic_input(text, choices)
-                if picked:
-                    await start_selected_topic(update.message, context, user_id, prog, picked)
-                    return
-
-                # Only allow switching programs by name/code (never bare digits)
-                other_prog = parse_program_text(text)
-                if other_prog and other_prog != prog:
-                    if other_prog in allowed:
-                        await enter_program(update.message, context, user_id, access, other_prog)
-                    else:
-                        await send_program_menu(
-                            update.message,
-                            context,
-                            allowed,
-                            heading=f'You are not enrolled in {PROGRAM_NAMES[other_prog]} ({other_prog}). Pick one below:',
-                            is_owner_user=is_owner_user,
-                        )
-                    return
-
-                await send_topic_menu(
-                    update.message,
-                    context,
-                    prog,
-                    heading=f'Tap a {PROGRAM_NAMES[prog]} ({prog}) topic below (or send its number/name):',
-                )
-                return
-
-            # Step 3 (teaching): program & topic are both locked in
-            active_topic = (
-                context.user_data.get('topic')
-                if context.user_data.get('topic_program') == active_program
-                else None
-            )
-            if not active_program or not active_topic:
-                await send_program_menu(
-                    update.message,
-                    context,
-                    allowed,
-                    is_owner_user=is_owner_user,
-                )
-                return
-
             _q_count, used_tokens = await asyncio.to_thread(get_today_usage, user_id)
             if used_tokens >= DAILY_TOKEN_LIMIT:
                 await update.message.reply_text(
-                    f'You have reached your daily limit of {DAILY_TOKEN_LIMIT} output tokens for today.\n\n'
-                    'Review what we covered and come back after midnight (Lagos time) to keep learning.'
+                    'You have reached your daily limit. Come back after midnight (Lagos time).'
                 )
                 return
+
+            tg_file = await media.get_file()
+            audio = bytes(await tg_file.download_as_bytearray())
+            filename = 'note.ogg' if update.message.voice else (media.file_name or 'audio.mp3')
+            text = await asyncio.to_thread(transcribe_audio, audio, filename)
         except Exception as err:
-            print('Pre-check error:', err, flush=True)
+            print('Voice note error:', err, flush=True)
             traceback.print_exc()
             await update.message.reply_text(
-                'Sorry, I had trouble checking your access right now. Please try again in a moment.'
+                'I could not hear that voice note. Please try again or type it.'
             )
             return
 
-        cur_offset = int(context.user_data.get('topic_offset') or 0)
-        cur_part = int(context.user_data.get('topic_part') or 0)
-        mode = 'continue' if CONTINUE_RE.match(text) else 'question'
-        awaiting = stage == 'await_focus'
+        if not text:
+            await update.message.reply_text('I did not catch any words. Please try again.')
+            return
+        await send_long(update.message, f'I heard: "{text}"')
+        await process_input(update, context, user_id, text)
 
-        if awaiting and mode == 'continue':
-            await update.message.reply_text('What would you like to learn from this one?')
+
+async def process_input(update, context, user_id, text):
+    """Shared by typed messages and voice notes. The caller holds the user lock."""
+    try:
+        access = await asyncio.to_thread(resolve_user_access, user_id, text)
+        if access['action'] == 'REPLY':
+            clear_flow_state(context)
+            await send_long(update.message, access['text'])
             return
 
-        focus = context.user_data.get('focus')
-        plan = context.user_data.get('focus_plan')
-        focus_chunks = context.user_data.get('focus_chunks')
-        total = len(re.findall(r'(?im)^\W*part\s+\d+', plan or '')) or 3
+        allowed = access['allowed_programs']
+        is_owner_user = access['is_owner']
 
-        if not awaiting and mode == 'continue' and cur_part >= total:
-            context.user_data['stage'] = 'await_focus'
-            await update.message.reply_text(
-                'We have finished that one. What else would you like to learn from this book?',
-                reply_markup=nav_buttons_after_finish(),
+        # Just verified with Candidate ID -> Step 1: ask which program (0 AI cost)
+        if access['action'] == 'CONFIRMED':
+            clear_flow_state(context)
+            await send_program_menu(
+                update.message,
+                context,
+                allowed,
+                heading='Verified! Which program do you want to learn?',
+                is_owner_user=False,
             )
             return
 
-        stop_typing = asyncio.Event()
-        typing_task = asyncio.create_task(
-            keep_typing(context.bot, update.effective_chat.id, stop_typing)
-        )
-        try:
-            done_flag = False
-            if awaiting:
-                status, reply, chunks = await asyncio.to_thread(
-                    plan_focus, user_id, active_program, active_topic, text
-                )
-                if status == 'COVERED':
-                    context.user_data['focus'] = text
-                    context.user_data['focus_plan'] = reply
-                    context.user_data['focus_chunks'] = chunks
-                    context.user_data['topic_part'] = 0
-                    context.user_data['stage'] = 'teaching'
-            elif mode == 'continue' and focus_chunks:
-                status, reply = await asyncio.to_thread(
-                    teach_part, user_id, active_program, active_topic,
-                    focus, plan, focus_chunks, cur_part + 1, total
-                )
-                if status == 'COVERED':
-                    context.user_data['topic_part'] = cur_part + 1
-                    done_flag = cur_part + 1 >= total
+        stage = context.user_data.get('stage')
+        active_program = context.user_data.get('active_program')
+
+        # Guard if student's active program was revoked on the Sheet
+        if active_program and active_program not in allowed:
+            clear_flow_state(context)
+            await send_program_menu(
+                update.message,
+                context,
+                allowed,
+                heading='Your program access changed. Pick a program below:',
+                is_owner_user=is_owner_user,
+            )
+            return
+
+        # "switch to voice / text / both" works at any point (0 AI cost)
+        new_mode = parse_mode_switch(text)
+        if not new_mode and stage == 'pick_mode':
+            new_mode = parse_mode_word(text)
+        if new_mode:
+            if new_mode != 'text' and not DEEPGRAM_API_KEY:
+                await update.message.reply_text('Voice replies are not switched on yet.')
+                return
+            await set_mode(update.message, context, user_id, new_mode)
+            return
+
+        # Greetings / "programs" / "menu" -> ALWAYS Step 1 (0 AI cost)
+        if RESET_TO_PROGRAMS_RE.match(text):
+            await send_program_menu(
+                update.message,
+                context,
+                allowed,
+                is_owner_user=is_owner_user,
+            )
+            return
+
+        # "topics" / "change topic" / "back" -> Step 2 (or Step 1 if no program chosen)
+        if SHOW_TOPICS_RE.match(text):
+            prog = active_program if active_program in allowed else None
+            if prog:
+                await send_topic_menu(update.message, context, prog)
             else:
-                reply, _offset, _part, _done = await asyncio.to_thread(
-                    answer_question,
-                    user_id,
-                    active_program,
-                    text,
-                    selected_topic=active_topic,
-                    mode='question',
-                    topic_offset=cur_offset,
-                    topic_part=cur_part,
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    is_owner_user=is_owner_user,
                 )
-        except Exception as err:
-            print('Answer error:', err, flush=True)
-            traceback.print_exc()
-            await update.message.reply_text(
-                'Sorry, I ran into a problem trying to answer that right now. '
-                'Please try again in a moment.'
+            return
+
+        # Step 1 (or cold start after Render restart): NEVER call AI yet!
+        if stage in (None, 'pick_program'):
+            status, chosen_prog = match_program_input(text, allowed)
+            if status == 'OK':
+                await enter_program(update.message, context, user_id, access, chosen_prog)
+            elif status == 'DENIED':
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    heading=f'You are not enrolled in {PROGRAM_NAMES[chosen_prog]} ({chosen_prog}). Pick one below:',
+                    is_owner_user=is_owner_user,
+                )
+            else:
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    is_owner_user=is_owner_user,
+                )
+            return
+
+        # Step 2 (waiting for topic choice): NEVER call AI yet!
+        if stage == 'pick_topic':
+            choices = context.user_data.get('topic_choices') or []
+            prog = context.user_data.get('topic_program') or active_program
+            if not prog or prog not in allowed:
+                await send_program_menu(
+                    update.message,
+                    context,
+                    allowed,
+                    is_owner_user=is_owner_user,
+                )
+                return
+
+            # Match topic choice FIRST (numbers like "1" / "2" pick topics, never programs!)
+            picked = match_topic_input(text, choices)
+            if picked:
+                await start_selected_topic(update.message, context, user_id, prog, picked)
+                return
+
+            # Only allow switching programs by name/code (never bare digits)
+            other_prog = parse_program_text(text)
+            if other_prog and other_prog != prog:
+                if other_prog in allowed:
+                    await enter_program(update.message, context, user_id, access, other_prog)
+                else:
+                    await send_program_menu(
+                        update.message,
+                        context,
+                        allowed,
+                        heading=f'You are not enrolled in {PROGRAM_NAMES[other_prog]} ({other_prog}). Pick one below:',
+                        is_owner_user=is_owner_user,
+                    )
+                return
+
+            await send_topic_menu(
+                update.message,
+                context,
+                prog,
+                heading=f'Tap a {PROGRAM_NAMES[prog]} ({prog}) topic below (or send its number/name):',
             )
             return
-        finally:
-            stop_typing.set()
-            await typing_task
 
-        markup = nav_buttons_after_finish() if done_flag else None
-        await send_long(update.message, reply, reply_markup=markup)
+        # Step 3 (teaching): program & topic are both locked in
+        active_topic = (
+            context.user_data.get('topic')
+            if context.user_data.get('topic_program') == active_program
+            else None
+        )
+        if not active_program or not active_topic:
+            await send_program_menu(
+                update.message,
+                context,
+                allowed,
+                is_owner_user=is_owner_user,
+            )
+            return
+
+        # Still choosing Voice / Text / Both (0 AI cost)
+        if stage == 'pick_mode':
+            await send_mode_menu(update.message, context, active_topic)
+            return
+
+        prefs = await asyncio.to_thread(get_prefs, user_id)
+        uses_voice = bool(DEEPGRAM_API_KEY) and prefs['mode'] != 'text'
+        token_limit = min(VOICE_TOKEN_LIMIT, DAILY_TOKEN_LIMIT) if uses_voice else DAILY_TOKEN_LIMIT
+
+        _q_count, used_tokens = await asyncio.to_thread(get_today_usage, user_id)
+        if used_tokens >= token_limit:
+            if uses_voice and used_tokens < DAILY_TOKEN_LIMIT:
+                await update.message.reply_text(
+                    'You have reached your daily limit for voice.\n\n'
+                    'Say "switch to text" to keep learning today.'
+                )
+            else:
+                await update.message.reply_text(
+                    f'You have reached your daily limit of {token_limit} output tokens for today.\n\n'
+                    'Review what we covered and come back after midnight (Lagos time) to keep learning.'
+                )
+            return
+    except Exception as err:
+        print('Pre-check error:', err, flush=True)
+        traceback.print_exc()
+        await update.message.reply_text(
+            'Sorry, I had trouble checking your access right now. Please try again in a moment.'
+        )
+        return
+
+    cur_offset = int(context.user_data.get('topic_offset') or 0)
+    cur_part = int(context.user_data.get('topic_part') or 0)
+    # Spoken words often come back with commas ("Yes, please")
+    mode = 'continue' if CONTINUE_RE.match(text.replace(',', '')) else 'question'
+    awaiting = stage == 'await_focus'
+
+    if awaiting and mode == 'continue':
+        await deliver(update.message, context, user_id, 'What would you like to learn from this one?')
+        return
+
+    focus = context.user_data.get('focus')
+    plan = context.user_data.get('focus_plan')
+    focus_chunks = context.user_data.get('focus_chunks')
+    total = len(re.findall(r'(?im)^\W*part\s+\d+', plan or '')) or 3
+    # The first message after the plan is the answer to Ava's experience question
+    first_part = not awaiting and bool(focus_chunks) and cur_part == 0
+
+    if not awaiting and mode == 'continue' and cur_part >= total:
+        context.user_data['stage'] = 'await_focus'
+        await deliver(
+            update.message,
+            context,
+            user_id,
+            'We have finished that one. What else would you like to learn from this book?',
+            reply_markup=nav_buttons_after_finish(),
+        )
+        return
+
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(
+        keep_typing(context.bot, update.effective_chat.id, stop_typing)
+    )
+    try:
+        done_flag = False
+        if awaiting:
+            status, reply, chunks = await asyncio.to_thread(
+                plan_focus, user_id, active_program, active_topic, text
+            )
+            if status == 'COVERED':
+                context.user_data['focus'] = text
+                context.user_data['focus_plan'] = reply
+                context.user_data['focus_chunks'] = chunks
+                context.user_data['topic_part'] = 0
+                context.user_data['stage'] = 'teaching'
+                context.user_data.pop('experience', None)
+        elif first_part or (mode == 'continue' and focus_chunks):
+            status, reply = await asyncio.to_thread(
+                teach_part, user_id, active_program, active_topic,
+                focus, plan, focus_chunks, cur_part + 1, total,
+                text if first_part else None,
+                text if first_part else context.user_data.get('experience'),
+            )
+            if status == 'COVERED':
+                if first_part:
+                    context.user_data['experience'] = text
+                context.user_data['topic_part'] = cur_part + 1
+                done_flag = cur_part + 1 >= total
+        else:
+            reply, _offset, _part, _done = await asyncio.to_thread(
+                answer_question,
+                user_id,
+                active_program,
+                text,
+                selected_topic=active_topic,
+                mode='question',
+                topic_offset=cur_offset,
+                topic_part=cur_part,
+            )
+    except Exception as err:
+        print('Answer error:', err, flush=True)
+        traceback.print_exc()
+        await update.message.reply_text(
+            'Sorry, I ran into a problem trying to answer that right now. '
+            'Please try again in a moment.'
+        )
+        return
+    finally:
+        stop_typing.set()
+        await typing_task
+
+    markup = nav_buttons_after_finish() if done_flag else None
+    await deliver(update.message, context, user_id, reply, reply_markup=markup)
 
 
 def main():
@@ -1952,16 +2467,24 @@ def main():
     app.add_handler(CommandHandler('topics', topics_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('reset', reset_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('switch', switch_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('voices', voices_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('program', program_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('stats', stats_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('gaps', gaps_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(handle_program_button, pattern=r'^prog:'))
     app.add_handler(CallbackQueryHandler(handle_topic_button, pattern=r'^topic:'))
     app.add_handler(CallbackQueryHandler(handle_action_button, pattern=r'^act:'))
+    app.add_handler(CallbackQueryHandler(handle_voice_buttons, pattern=r'^(?:mode:|vsel:|vok:|vmore$)'))
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
             handle_text,
+        )
+    )
+    app.add_handler(
+        MessageHandler(
+            (filters.VOICE | filters.AUDIO) & filters.ChatType.PRIVATE,
+            handle_voice,
         )
     )
     app.run_polling(drop_pending_updates=True)
