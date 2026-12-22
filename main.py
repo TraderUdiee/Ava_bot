@@ -34,21 +34,17 @@ TOKEN = os.environ['TELEGRAM_TOKEN']
 OWNER_ID = int(os.environ['OWNER_ID'])
 SUPABASE_URL = os.environ['SUPABASE_URL'].strip().rstrip('/')
 SUPABASE_KEY = os.environ['SUPABASE_KEY'].strip()
-GOOGLE_API_KEY = os.environ['GOOGLE_API_KEY'].strip()
+OPENROUTER_KEY = os.environ['OPENROUTER_KEY'].strip()
+GOOGLE_API_KEY = os.environ['GOOGLE_API_KEY'].strip()  # Needed for lesson search embeddings
 GOOGLE_CREDS_RAW = os.environ['GOOGLE_CREDS'].strip()
 SHEET_ID = os.environ['SHEET_ID'].strip()
 SHEET_TAB = os.environ.get('SHEET_TAB', 'Form Responses 1').strip()
 
-
-def _clean_model_name(name):
-    name = (name or '').strip()
-    if name.startswith('models/'):
-        return name[len('models/'):]
-    return name
-
-
-AVA_MODEL = _clean_model_name(os.environ['AVA_MODEL'])
-AVA_BACKUP_MODEL = _clean_model_name(os.environ.get('AVA_BACKUP_MODEL', ''))
+# Matches Naya's exact OpenRouter defaults (Render overrides are optional).
+DEFAULT_MODEL = 'anthropic/claude-haiku-5.5'
+DEFAULT_BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
+AVA_MODEL = (os.environ.get('AVA_MODEL') or '').strip() or DEFAULT_MODEL
+AVA_BACKUP_MODEL = (os.environ.get('AVA_BACKUP_MODEL') or '').strip() or DEFAULT_BACKUP_MODEL
 DAILY_TOKEN_LIMIT = int(os.environ.get('AVA_DAILY_TOKEN_LIMIT', '15000'))
 
 EMBED_MODEL = 'gemini-embedding-001'
@@ -56,13 +52,12 @@ EMBED_URL = (
     f'https://generativelanguage.googleapis.com/v1beta/models/'
     f'{EMBED_MODEL}:batchEmbedContents'
 )
-GENERATE_URL_TEMPLATE = (
-    'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
-)
+OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions'
 
 FIRST_MAX_OUTPUT_TOKENS = 1024
 RETRY_MAX_OUTPUT_TOKENS = 2048
 REQUEST_TIMEOUT = 45
+GENERATE_TIMEOUT = 90
 HISTORY_LIMIT = 10
 MATCH_COUNT = 5
 SHEET_CACHE_TTL = 180        # seconds
@@ -518,7 +513,7 @@ def get_latest_gaps(limit=20):
     return res.data or []
 
 
-# ---------- Google APIs: embeddings + text generation ----------
+# ---------- Embeddings (Google) + text generation (OpenRouter) ----------
 def embed_query(text):
     body = {
         'requests': [
@@ -556,45 +551,53 @@ def embed_query(text):
     raise RuntimeError(f'Query embedding failed: {last_err}')
 
 
-def build_contents(history_rows, current_user_prompt):
+def build_messages(system_prompt, history_rows, current_user_prompt):
     items = []
     for row in history_rows:
-        role = row.get('role')
+        raw_role = row.get('role')
+        if raw_role == 'user':
+            role = 'user'
+        elif raw_role in ('model', 'assistant'):
+            role = 'assistant'
+        else:
+            continue
         content = clean_text(row.get('content', '')).strip()
-        if role not in ('user', 'model') or not content:
+        if not content:
             continue
         if items and items[-1]['role'] == role:
-            items[-1]['parts'][0]['text'] += '\n\n' + content
+            items[-1]['content'] += '\n\n' + content
         else:
-            items.append({'role': role, 'parts': [{'text': content}]})
+            items.append({'role': role, 'content': content})
 
     while items and items[0]['role'] != 'user':
         items.pop(0)
 
     if items and items[-1]['role'] == 'user':
-        items[-1]['parts'][0]['text'] += '\n\n' + current_user_prompt
+        items[-1]['content'] += '\n\n' + current_user_prompt
     else:
-        items.append({'role': 'user', 'parts': [{'text': current_user_prompt}]})
-    return items
+        items.append({'role': 'user', 'content': current_user_prompt})
+
+    return [{'role': 'system', 'content': system_prompt}] + items
 
 
-def _call_generate_once(model, system_prompt, contents, max_output_tokens):
-    url = GENERATE_URL_TEMPLATE.format(model=model)
+def _call_generate_once(model, messages, max_output_tokens):
     body = {
-        'systemInstruction': {'parts': [{'text': system_prompt}]},
-        'contents': contents,
-        'generationConfig': {
-            'maxOutputTokens': max_output_tokens,
-            'temperature': 0.35,
-        },
+        'model': model,
+        'messages': messages,
+        'max_tokens': max_output_tokens,
+        'temperature': 0.35,
+    }
+    headers = {
+        'Authorization': f'Bearer {OPENROUTER_KEY}',
+        'Content-Type': 'application/json',
     }
     for attempt in range(2):
         try:
             res = requests.post(
-                url,
-                params={'key': GOOGLE_API_KEY},
+                OPENROUTER_API_URL,
+                headers=headers,
                 json=body,
-                timeout=REQUEST_TIMEOUT,
+                timeout=GENERATE_TIMEOUT,
             )
             break
         except requests.Timeout as err:
@@ -606,51 +609,42 @@ def _call_generate_once(model, system_prompt, contents, max_output_tokens):
         raise RuntimeError(f'Model {model} HTTP {res.status_code}: {res.text[:300]}')
 
     data = res.json()
-    candidates = data.get('candidates') or []
-    if not candidates:
-        feedback = data.get('promptFeedback') or {}
-        raise RuntimeError(f'Model {model} returned no candidates: {feedback}')
+    choices = data.get('choices') or []
+    if not choices:
+        raise RuntimeError(f'Model {model} returned no choices: {str(data)[:250]}')
 
-    candidate = candidates[0]
-    finish_reason = str(candidate.get('finishReason') or '')
-    parts = (candidate.get('content') or {}).get('parts') or []
-    text_pieces = [
-        p.get('text', '')
-        for p in parts
-        if not p.get('thought', False) and p.get('text')
-    ]
-    text = ''.join(text_pieces).strip()
+    choice = choices[0]
+    finish_reason = str(choice.get('finish_reason') or '')
+    message = choice.get('message') or {}
+    text = (message.get('content') or '').strip()
 
-    usage = data.get('usageMetadata') or {}
-    out_tokens = (
-        int(usage.get('candidatesTokenCount') or 0)
-        + int(usage.get('thoughtsTokenCount') or 0)
-    )
+    usage = data.get('usage') or {}
+    out_tokens = int(usage.get('completion_tokens') or 0)
     if out_tokens <= 0 and text:
         out_tokens = max(1, len(text) // 4)
     return text, finish_reason, out_tokens
 
 
-def call_model_with_retry(model, system_prompt, contents):
+def call_model_with_retry(model, messages):
     text, finish_reason, out_tokens = _call_generate_once(
-        model, system_prompt, contents, FIRST_MAX_OUTPUT_TOKENS
+        model, messages, FIRST_MAX_OUTPUT_TOKENS
     )
-    if finish_reason.upper() in ('MAX_TOKENS', 'LENGTH'):
+    if finish_reason.lower() in ('max_tokens', 'length'):
         print(
             f'Model {model} hit {finish_reason}; retrying once with bigger token limit...',
             flush=True,
         )
         text, finish_reason, out_tokens = _call_generate_once(
-            model, system_prompt, contents, RETRY_MAX_OUTPUT_TOKENS
+            model, messages, RETRY_MAX_OUTPUT_TOKENS
         )
     if not text:
         raise RuntimeError(
-            f'Model {model} returned empty text (finishReason={finish_reason}).'
+            f'Model {model} returned empty text (finish_reason={finish_reason}).'
         )
     return text, out_tokens
 
 
-def generate_with_backup(system_prompt, contents):
+def generate_with_backup(messages):
     models_to_try = [AVA_MODEL]
     if AVA_BACKUP_MODEL and AVA_BACKUP_MODEL != AVA_MODEL:
         models_to_try.append(AVA_BACKUP_MODEL)
@@ -658,7 +652,7 @@ def generate_with_backup(system_prompt, contents):
     errors = []
     for model in models_to_try:
         try:
-            return call_model_with_retry(model, system_prompt, contents)
+            return call_model_with_retry(model, messages)
         except Exception as err:
             print(f'Model failure ({model}): {err}', flush=True)
             errors.append(f'{model}: {err}')
@@ -787,9 +781,9 @@ def answer_question(telegram_id, program, question):
         f'<student_question>\n{clean_text(question)}\n</student_question>'
     )
     system_prompt = build_system_prompt(program, locked_topics, open_topics + mixed_topics)
-    contents = build_contents(history_rows, user_prompt)
+    messages = build_messages(system_prompt, history_rows, user_prompt)
 
-    raw_reply, out_tokens = generate_with_backup(system_prompt, contents)
+    raw_reply, out_tokens = generate_with_backup(messages)
     status, reply = parse_model_response(raw_reply)
 
     record_usage(telegram_id, out_tokens)
