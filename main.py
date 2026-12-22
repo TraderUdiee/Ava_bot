@@ -60,6 +60,7 @@ REQUEST_TIMEOUT = 45
 GENERATE_TIMEOUT = 90
 HISTORY_LIMIT = 10
 MATCH_COUNT = 5
+FOCUS_MATCH_COUNT = 8        # lesson sections pulled for what the student wants to learn
 CHUNKS_PER_PART = 2          # chunks served per lesson part (no repeated text)
 MAX_MENU_BUTTONS = 50        # Telegram safety cap per inline keyboard
 SHEET_CACHE_TTL = 180        # seconds
@@ -317,6 +318,9 @@ def clear_topic_state(context):
     context.user_data.pop('topic_program', None)
     context.user_data.pop('topic_offset', None)
     context.user_data.pop('topic_part', None)
+    context.user_data.pop('focus', None)
+    context.user_data.pop('focus_plan', None)
+    context.user_data.pop('focus_chunks', None)
     context.user_data.pop('topic_choices', None)
     context.user_data.pop('topic_menu_msg_id', None)
 
@@ -508,14 +512,14 @@ def get_program_topics(program):
     return open_topics, locked_topics, mixed_topics
 
 
-def match_lesson_chunks(query_vector, program, filter_topic=None):
+def match_lesson_chunks(query_vector, program, filter_topic=None, match_count=MATCH_COUNT):
     sb = get_supabase()
     res = sb.rpc(
         'match_chunks',
         {
             'query_embedding': query_vector,
             'filter_program': program,
-            'match_count': MATCH_COUNT,
+            'match_count': match_count,
             'filter_topic': filter_topic,
         },
     ).execute()
@@ -1041,6 +1045,79 @@ def answer_question(
     return reply, new_offset, new_part, done_flag
 
 
+# ---------- Focused lessons: plan the parts, then teach one part at a time ----------
+def _excerpts(chunks):
+    return '\n\n---\n\n'.join(clean_text(c.get('content') or '') for c in chunks)
+
+
+def _ask_tutor(telegram_id, program, topic, task, chunks, history_rows, student_text):
+    open_topics, locked_topics, mixed_topics = get_program_topics(program)
+    if topic in locked_topics:
+        return 'LOCKED', 'That topic is currently locked by your instructor.'
+
+    system_prompt = build_system_prompt(
+        program, locked_topics, open_topics + mixed_topics, selected_topic=topic
+    )
+    system_prompt += '\n\nTASK FOR THIS REPLY (overrides rule 6 on length):\n' + task
+    user_prompt = (
+        f'<lesson_excerpts>\n{_excerpts(chunks)}\n</lesson_excerpts>\n\n'
+        f'<student_question>\n{clean_text(student_text)}\n</student_question>'
+    )
+    raw_reply, out_tokens = generate_with_backup(
+        build_messages(system_prompt, history_rows, user_prompt)
+    )
+    record_usage(telegram_id, out_tokens)
+    return parse_model_response(raw_reply)
+
+
+def plan_focus(telegram_id, program, topic, focus):
+    """Find what the student asked for inside the book and split it into parts."""
+    clear_history(telegram_id)
+    query_vector = embed_query(f'{topic} {focus}')
+    found = match_lesson_chunks(
+        query_vector, program, filter_topic=topic, match_count=FOCUS_MATCH_COUNT
+    )
+    open_texts = {c.get('content') for c in get_topic_open_chunks(program, topic)}
+    chunks = [{'content': c.get('content')} for c in found if c.get('content') in open_texts]
+    if not chunks:
+        log_gap(telegram_id, program, focus)
+        return 'UNCOVERED', 'I could not find that in this book. Tell me another thing you want to learn from it.', []
+
+    task = (
+        'Do NOT teach yet. Split ONLY what the student wants to learn into 2 to 4 parts, '
+        'using only the excerpts. Write one short line per part, each starting with '
+        '"Part 1:", "Part 2:" and so on, saying what that part will cover. Then ask if they '
+        'are ready for Part 1. If the excerpts do not cover their request, say so, give no '
+        'parts, ask what else they want to learn, and use STATUS: UNCOVERED.'
+    )
+    status, reply = _ask_tutor(telegram_id, program, topic, task, chunks, [], focus)
+    if status == 'UNCOVERED':
+        log_gap(telegram_id, program, focus)
+    elif status == 'COVERED':
+        save_message_pair(telegram_id, focus, reply)
+    return status, reply, chunks
+
+
+def teach_part(telegram_id, program, topic, focus, plan, chunks, part, total):
+    ending = (
+        'This is the last part, so end with one short check question.'
+        if part >= total
+        else 'End by asking if they are ready for the next part.'
+    )
+    task = (
+        f'The student wants to learn: <focus>{clean_text(focus)}</focus>\n'
+        f'Lesson plan:\n<plan>{clean_text(plan)}</plan>\n'
+        f'Teach ONLY Part {part} of this plan in 3 to 5 short sentences with one quick '
+        f'example. Do not repeat earlier parts. {ending}'
+    )
+    history_rows = get_history(telegram_id, HISTORY_LIMIT)
+    request = f'Teach me Part {part}'
+    status, reply = _ask_tutor(telegram_id, program, topic, task, chunks, history_rows, request)
+    if status == 'COVERED':
+        save_message_pair(telegram_id, request, reply)
+    return status, reply
+
+
 # ---------- Step 1 & Step 2 menus (ZERO AI cost) ----------
 async def send_program_menu(message, context, allowed_programs, heading=None, is_owner_user=False):
     clear_topic_state(context)
@@ -1269,54 +1346,18 @@ async def enter_program(message, context, user_id, access, program):
 
 
 async def start_selected_topic(message, context, user_id, program, selected_topic):
-    _q_count, used_tokens = await asyncio.to_thread(get_today_usage, user_id)
-    if used_tokens >= DAILY_TOKEN_LIMIT:
-        await message.reply_text(
-            f'You have reached your daily limit of {DAILY_TOKEN_LIMIT} output tokens.\n'
-            'Come back after midnight (Lagos time) to keep learning.'
-        )
-        return False
-
-    await message.reply_text(f'Topic: {selected_topic}')
-
-    stop_typing = asyncio.Event()
-    typing_task = asyncio.create_task(
-        keep_typing(context.bot, message.chat_id, stop_typing)
-    )
-    try:
-        reply, new_offset, new_part, done_flag = await asyncio.to_thread(
-            answer_question,
-            user_id,
-            program,
-            selected_topic,
-            selected_topic=selected_topic,
-            mode='start',
-            topic_offset=0,
-            topic_part=1,
-        )
-    except Exception as err:
-        print('Topic start error:', err, flush=True)
-        traceback.print_exc()
-        await send_topic_menu(
-            message,
-            context,
-            program,
-            heading='Sorry, I ran into a problem starting that topic. Tap it again (or pick another):',
-        )
-        return False
-    finally:
-        stop_typing.set()
-        await typing_task
-
-    context.user_data['stage'] = 'teaching'
+    # Ask what the student wants before teaching anything (no AI cost)
+    for key in ('focus', 'focus_plan', 'focus_chunks'):
+        context.user_data.pop(key, None)
+    context.user_data['stage'] = 'await_focus'
     context.user_data['active_program'] = program
     context.user_data['topic'] = selected_topic
     context.user_data['topic_program'] = program
-    context.user_data['topic_offset'] = new_offset
-    context.user_data['topic_part'] = new_part
-
-    markup = nav_buttons_after_finish() if done_flag else None
-    await send_long(message, reply, reply_markup=markup)
+    context.user_data['topic_offset'] = 0
+    context.user_data['topic_part'] = 0
+    await message.reply_text(
+        f'Topic: {selected_topic}\n\nWhat would you like to learn from this one?'
+    )
     return True
 
 
@@ -1826,27 +1867,62 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         cur_offset = int(context.user_data.get('topic_offset') or 0)
-        cur_part = int(context.user_data.get('topic_part') or 1)
+        cur_part = int(context.user_data.get('topic_part') or 0)
         mode = 'continue' if CONTINUE_RE.match(text) else 'question'
+        awaiting = stage == 'await_focus'
+
+        if awaiting and mode == 'continue':
+            await update.message.reply_text('What would you like to learn from this one?')
+            return
+
+        focus = context.user_data.get('focus')
+        plan = context.user_data.get('focus_plan')
+        focus_chunks = context.user_data.get('focus_chunks')
+        total = len(re.findall(r'(?im)^\W*part\s+\d+', plan or '')) or 3
+
+        if not awaiting and mode == 'continue' and cur_part >= total:
+            context.user_data['stage'] = 'await_focus'
+            await update.message.reply_text(
+                'We have finished that one. What else would you like to learn from this book?',
+                reply_markup=nav_buttons_after_finish(),
+            )
+            return
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(
             keep_typing(context.bot, update.effective_chat.id, stop_typing)
         )
         try:
-            reply, new_offset, new_part, done_flag = await asyncio.to_thread(
-                answer_question,
-                user_id,
-                active_program,
-                text,
-                selected_topic=active_topic,
-                mode=mode,
-                topic_offset=cur_offset,
-                topic_part=cur_part,
-            )
-            if mode == 'continue':
-                context.user_data['topic_offset'] = new_offset
-                context.user_data['topic_part'] = new_part
+            done_flag = False
+            if awaiting:
+                status, reply, chunks = await asyncio.to_thread(
+                    plan_focus, user_id, active_program, active_topic, text
+                )
+                if status == 'COVERED':
+                    context.user_data['focus'] = text
+                    context.user_data['focus_plan'] = reply
+                    context.user_data['focus_chunks'] = chunks
+                    context.user_data['topic_part'] = 0
+                    context.user_data['stage'] = 'teaching'
+            elif mode == 'continue' and focus_chunks:
+                status, reply = await asyncio.to_thread(
+                    teach_part, user_id, active_program, active_topic,
+                    focus, plan, focus_chunks, cur_part + 1, total
+                )
+                if status == 'COVERED':
+                    context.user_data['topic_part'] = cur_part + 1
+                    done_flag = cur_part + 1 >= total
+            else:
+                reply, _offset, _part, _done = await asyncio.to_thread(
+                    answer_question,
+                    user_id,
+                    active_program,
+                    text,
+                    selected_topic=active_topic,
+                    mode='question',
+                    topic_offset=cur_offset,
+                    topic_part=cur_part,
+                )
         except Exception as err:
             print('Answer error:', err, flush=True)
             traceback.print_exc()
@@ -1859,7 +1935,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             stop_typing.set()
             await typing_task
 
-        markup = nav_buttons_after_finish() if (done_flag and mode == 'continue') else None
+        markup = nav_buttons_after_finish() if done_flag else None
         await send_long(update.message, reply, reply_markup=markup)
 
 
