@@ -2665,5 +2665,44 @@ async def process_input(update, context, user_id, text):
     markup = nav_buttons_after_finish() if done_flag else None
     await deliver(update.message, context, user_id, reply, reply_markup=markup)
 
+
+def main():
+    threading.Thread(target=run_web, daemon=True).start()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .concurrent_updates(True)
+        .post_init(set_menu_commands)
+        .build()
+    )
+    app.add_handler(CommandHandler('start', start_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('programs', programs_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('topics', topics_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('reset', reset_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('switch', switch_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler(['text', 'voice', 'both'], mode_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('voices', voices_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('program', program_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('stats', stats_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('gaps', gaps_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(handle_program_button, pattern=r'^prog:'))
+    app.add_handler(CallbackQueryHandler(handle_topic_button, pattern=r'^topic:'))
+    app.add_handler(CallbackQueryHandler(handle_action_button, pattern=r'^act:'))
+    app.add_handler(CallbackQueryHandler(handle_voice_buttons, pattern=r'^(?:mode:|vsel:|vok:|vmore$)'))
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+            handle_text,
+        )
+    )
+    app.add_handler(
+        MessageHandler(
+            (filters.VOICE | filters.AUDIO) & filters.ChatType.PRIVATE,
+            handle_voice,
+        )
+    )
+    app.run_polling(drop_pending_updates=True)
+
+
 if __name__ == '__main__':
     main()
