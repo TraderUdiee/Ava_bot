@@ -2665,6 +2665,5 @@ async def process_input(update, context, user_id, text):
     markup = nav_buttons_after_finish() if done_flag else None
     await deliver(update.message, context, user_id, reply, reply_markup=markup)
 
-
-def main():
-   
+if __name__ == '__main__':
+    main()
