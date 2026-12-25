@@ -920,9 +920,7 @@ def transcribe_audio(audio_bytes, filename):
 def synthesize_speech(text, voice):
     res = requests.post(
         DEEPGRAM_TTS_URL,
-        # Without bit_rate, Deepgram uses 12,000 for Opus, which sounds like a radio
-        params={'model': f'flux-{voice}-en', 'encoding': 'opus', 'container': 'ogg',
-                'bit_rate': TTS_BIT_RATE},
+        params={'model': f'flux-{voice}-en', 'encoding': 'mp3', 'bit_rate': TTS_BIT_RATE},
         headers={'Authorization': f'Token {DEEPGRAM_API_KEY}'},
         json={'text': text},
         timeout=REQUEST_TIMEOUT,
@@ -972,7 +970,7 @@ async def deliver(message, context, user_id, text, reply_markup=None, force_mode
             audio = await asyncio.to_thread(synthesize_speech, piece, prefs['voice'])
             await asyncio.to_thread(add_voice_chars, user_id, len(piece))
             markup = reply_markup if idx == len(pieces) - 1 and not written else None
-            await message.reply_voice(voice=audio, reply_markup=markup)
+            await message.reply_voice(voice=audio, filename='voice.mp3', reply_markup=markup)
         except Exception as err:
             print('Voice reply error:', err, flush=True)
             # Send whatever has not been spoken yet as text
@@ -1794,7 +1792,7 @@ async def send_voice_preview(message, voice):
         InlineKeyboardButton('Pick another', callback_data='vmore'),
     ]])
     caption = f'{VOICES[voice]}. Would you like this voice?'
-    cache_key = f'{voice}-{TTS_BIT_RATE}'
+    cache_key = f'{voice}-mp3'
     file_id = await asyncio.to_thread(get_preview_file_id, cache_key)
     if file_id:
         try:
@@ -1807,7 +1805,9 @@ async def send_voice_preview(message, voice):
         'and this is how I will sound when I teach you.'
     )
     audio = await asyncio.to_thread(synthesize_speech, line, voice)
-    sent = await message.reply_voice(voice=audio, caption=caption, reply_markup=markup)
+    sent = await message.reply_voice(
+        voice=audio, filename='voice.mp3', caption=caption, reply_markup=markup
+    )
     if sent.voice:
         await asyncio.to_thread(save_preview_file_id, cache_key, sent.voice.file_id)
 
